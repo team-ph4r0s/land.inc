@@ -79,7 +79,7 @@ test('shield blocks destructive commands and project traversal, masks secrets an
 test('offline npm install exposes MCP tools through JSON-RPC stdio', { timeout: 15_000 }, async (t) => {
   const runtime = mkdtempSync(join(tmpdir(), 'land-mcp-runtime-'));
   t.after(() => rmSync(runtime, { force: true, recursive: true }));
-  assert.equal(await installBundledMcp(runtime), '1.5.0');
+  assert.equal(await installBundledMcp(runtime), '2.0.0');
   const messages = [
     { id: 1, method: 'initialize', params: { protocolVersion: '2025-11-25' } },
     { id: 2, method: 'tools/list' },
