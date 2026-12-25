@@ -36,7 +36,7 @@ export default defineConfig({
     rollupOptions: {
       output: {
         manualChunks: {
-          pixi: ['pixi.js'],
+          pixi: ['pixi.js', 'pixi.js/unsafe-eval'],
         },
       },
     },

@@ -206,7 +206,7 @@ function renderProfileCard(
   return `
     <div class="agent-card" data-agent-id="${esc(agent.id)}">
       <div class="agent-card-head">
-        <div class="agent-avatar avatar-${esc(ex)}" title="${esc(providerLabel(ex))}">${esc(avatarLetter)}</div>
+        <div class="agent-avatar avatar-${esc(ex)}" title="${esc(providerLabel(ex))}" aria-hidden="true">${esc(avatarLetter)}</div>
         <div class="agent-card-title-group">
           <div class="agent-card-name">${esc(agent.name)}</div>
           <div class="agent-card-pills">
@@ -223,12 +223,12 @@ function renderProfileCard(
         backstoryText
           ? `
         <div class="agent-card-backstory">
-          <div class="backstory-preview ${expanded ? 'expanded' : ''}" data-backstory="${esc(agent.id)}">
+          <div class="backstory-preview ${expanded ? 'expanded' : ''}" id="backstory-${esc(agent.id)}" data-backstory="${esc(agent.id)}">
             ${esc(backstoryText)}
           </div>
           ${
             hasLongBackstory
-              ? `<button type="button" class="backstory-toggle" data-toggle-backstory="${esc(agent.id)}">${expanded ? 'Свернуть' : 'Подробнее'}</button>`
+              ? `<button type="button" class="backstory-toggle" data-toggle-backstory="${esc(agent.id)}" aria-expanded="${expanded}" aria-controls="backstory-${esc(agent.id)}">${expanded ? 'Свернуть' : 'Подробнее'}</button>`
               : ''
           }
         </div>
@@ -239,6 +239,7 @@ function renderProfileCard(
       <div class="agent-card-actions">
         <button type="button" class="card-btn primary" data-act="assign" data-agent-id="${esc(agent.id)}">${icon('chat', 13)}<span>Поручить</span></button>
         <button type="button" class="card-btn" data-act="join-team" data-agent-id="${esc(agent.id)}">${icon('team', 13)}<span>В команду</span></button>
+        <button type="button" class="card-btn" data-act="focus" data-agent-id="${esc(agent.id)}" aria-label="Показать в офисе: ${esc(agent.name)}">${icon('eye', 13)}<span>В офисе</span></button>
         <button type="button" class="card-btn" data-act="edit" data-agent-id="${esc(agent.id)}">${icon('edit', 13)}<span>Изменить</span></button>
         <button type="button" class="card-btn" data-act="duplicate" data-agent-id="${esc(agent.id)}">${icon('copy', 13)}<span>Дублировать</span></button>
         <button type="button" class="card-btn" data-act="export" data-agent-id="${esc(agent.id)}">${icon('download', 13)}<span>Экспорт</span></button>
@@ -544,8 +545,12 @@ export class Sidebar {
     this.presentDrawer(tab);
   }
 
+  private isDrawerOpen(): boolean {
+    return this.activeDrawer !== null || !this.drawerBackdrop.hidden;
+  }
+
   closeDrawers(): void {
-    if (!this.activeDrawer) return;
+    if (!this.isDrawerOpen()) return;
     this.activeDrawer = null;
     this.drawerBackdrop.hidden = true;
     this.settingsPane.hidden = true;
@@ -781,11 +786,27 @@ export class Sidebar {
     }
   }
 
-  private handleDocumentKeydown = (e: KeyboardEvent): void => {
-    if (!this.activeDrawer) return;
-    if (document.querySelector('dialog[open]')) return;
+  private isEscapeKey(e: KeyboardEvent): boolean {
+    return e.key === 'Escape' || e.key === 'Esc' || e.code === 'Escape';
+  }
 
-    if (e.key === 'Escape' && !e.defaultPrevented) {
+  private handleDrawerEscape = (e: KeyboardEvent): void => {
+    if (!this.isDrawerOpen()) return;
+    if (document.querySelector('dialog[open]')) return;
+    if (e.isComposing || e.defaultPrevented) return;
+    if (!this.isEscapeKey(e)) return;
+
+    e.preventDefault();
+    this.closeDrawers();
+  };
+
+  private handleDocumentKeydown = (e: KeyboardEvent): void => {
+    if (!this.isDrawerOpen()) return;
+    if (document.querySelector('dialog[open]')) return;
+    if (e.isComposing) return;
+
+    if (this.isEscapeKey(e)) {
+      if (e.defaultPrevented) return;
       e.preventDefault();
       this.closeDrawers();
       return;
@@ -854,6 +875,7 @@ export class Sidebar {
       this.pointerDownOnBackdrop = false;
     });
 
+    this.drawerBackdrop.addEventListener('keydown', this.handleDrawerEscape, true);
     document.addEventListener('keydown', this.handleDocumentKeydown);
 
     this.importInput.addEventListener('change', () => {
@@ -891,7 +913,13 @@ export class Sidebar {
       const id = toggleBtn.dataset.toggleBackstory!;
       if (this.expandedBackstories.has(id)) this.expandedBackstories.delete(id);
       else this.expandedBackstories.add(id);
-      if (this.last) this.render(...this.last);
+      if (this.last) {
+        this.render(...this.last);
+        const nextBtn = [...this.el.querySelectorAll<HTMLButtonElement>('[data-toggle-backstory]')].find(
+          (btn) => btn.dataset.toggleBackstory === id,
+        );
+        nextBtn?.focus({ preventScroll: true });
+      }
       return;
     }
 
@@ -926,6 +954,10 @@ export class Sidebar {
     }
     if (act === 'join-team') {
       this.onJoinTeam?.(agent);
+      return;
+    }
+    if (act === 'focus') {
+      this.onFocusAgent?.(agent.id);
       return;
     }
     if (act === 'edit') {
@@ -1045,6 +1077,7 @@ export class Sidebar {
       this.renderRafId = null;
     }
     window.clearInterval(this.tickTimer);
+    this.drawerBackdrop.removeEventListener('keydown', this.handleDrawerEscape, true);
     document.removeEventListener('keydown', this.handleDocumentKeydown);
     this.unsubAgents();
     this.drawerBackdrop.remove();

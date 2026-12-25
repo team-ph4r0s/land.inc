@@ -1,3 +1,9 @@
+// Copyright (c) 2025-2026 Pharos Team (team-ph4r0s): ghostoftheeleven, Johnny-Wickky
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original repository: https://github.com/team-ph4r0s/land.inc
+// Support: https://app.lava.top/pharosteam
+// Subject to GPLv3 Section 7(b) Additional Terms (see LICENSE and NOTICE).
+
 import {
   EXECUTOR_IDS,
   type BackupFile,
@@ -22,7 +28,10 @@ import {
 } from './ui-kit';
 import {
   AUTHORS_LABEL,
+  COPYRIGHT_LABEL,
   DONATION_URL,
+  LICENSE_SPDX,
+  LICENSE_SUMMARY,
   PROVIDER_META,
   REPO_URL,
   detectOs,
@@ -153,6 +162,16 @@ function clampUiScale(value: number): number {
 
 function formatScalePercent(scale: number): string {
   return `${Math.round(clampUiScale(scale) * 100)}%`;
+}
+
+function resolveSyncedTheme(s: LandSettings): 'system' | 'light' | 'dark' {
+  const pinned =
+    typeof document !== 'undefined' ? document.documentElement.dataset.theme : undefined;
+  if (pinned === 'light' || pinned === 'dark') {
+    return pinned;
+  }
+  const stored = s.general.theme;
+  return stored === 'light' || stored === 'dark' || stored === 'system' ? stored : 'system';
 }
 
 function validateHttpUrl(raw: string): { ok: true; url: string } | { ok: false; error: string } {
@@ -415,6 +434,8 @@ export class SettingsPanel {
   private diagnostics: DiagnosticsState = { status: 'idle' };
   private diagnosticsFetcher: () => Promise<ServerDiagnostics> = defaultDiagnosticsFetcher;
   private dnsObserver?: MutationObserver;
+  private themeObserver?: MutationObserver;
+  private draggingUiScale = false;
   private destroyed = false;
 
   readonly dnsMount: HTMLElement;
@@ -513,12 +534,18 @@ export class SettingsPanel {
     this.destroyed = true;
     this.dnsObserver?.disconnect();
     this.dnsObserver = undefined;
+    this.themeObserver?.disconnect();
+    this.themeObserver = undefined;
     for (const unsub of this.unsubscribers) unsub();
     this.unsubscribers.length = 0;
     this.el.removeEventListener('click', this.onClick);
     this.el.removeEventListener('input', this.onInput);
     this.el.removeEventListener('change', this.onChange);
     this.el.removeEventListener('keydown', this.onKeydown);
+    this.el.removeEventListener('pointerdown', this.onPointerDown);
+    window.removeEventListener('pointerup', this.onPointerEnd);
+    window.removeEventListener('pointercancel', this.onPointerEnd);
+    window.removeEventListener('blur', this.onPointerEnd);
   }
 
   private buildShell(): void {
@@ -674,8 +701,18 @@ export class SettingsPanel {
     const panel = this.sectionPanels.get(sec);
     if (!panel) return;
 
+    if (sec === 'general' && panel.querySelector('#setting-ui-scale')) {
+      this.syncGeneralControls(panel, store.settings);
+      this.renderedHtml.set(sec, this.buildSectionHtml(sec));
+      this.dirtySections.delete(sec);
+      return;
+    }
+
     const html = this.buildSectionHtml(sec);
     if (!force && this.renderedHtml.get(sec) === html) {
+      if (sec === 'general') {
+        this.syncThemeSelect(panel, store.settings);
+      }
       this.dirtySections.delete(sec);
       return;
     }
@@ -686,6 +723,9 @@ export class SettingsPanel {
     const elScroll = this.el.scrollTop;
 
     panel.innerHTML = html;
+    if (sec === 'general') {
+      this.syncThemeSelect(panel, store.settings);
+    }
     this.renderedHtml.set(sec, html);
     this.dirtySections.delete(sec);
 
@@ -693,6 +733,52 @@ export class SettingsPanel {
     this.el.scrollTop = elScroll;
     this.restoreFocus(panel, focusSnap);
     restoreParentScrolls(parentScrolls);
+  }
+
+  private syncThemeSelect(panel: HTMLElement, s: LandSettings): void {
+    const themeSelect = panel.querySelector<HTMLSelectElement>('#setting-theme');
+    if (!themeSelect) return;
+    const theme = resolveSyncedTheme(s);
+    if (themeSelect.value !== theme) {
+      themeSelect.value = theme;
+    }
+  }
+
+  private syncGeneralControls(panel: HTMLElement, s: LandSettings): void {
+    this.syncThemeSelect(panel, s);
+
+    if (!this.draggingUiScale) {
+      const scale = clampUiScale(s.general.uiScale);
+      const scaleInput = panel.querySelector<HTMLInputElement>('#setting-ui-scale');
+      if (scaleInput && scaleInput.value !== String(scale)) {
+        scaleInput.value = String(scale);
+      }
+      const scaleLabel = panel.querySelector<HTMLElement>('[data-scale-label]');
+      const formatted = formatScalePercent(scale);
+      if (scaleLabel && scaleLabel.textContent !== formatted) {
+        scaleLabel.textContent = formatted;
+      }
+    }
+
+    const fpsSelect = panel.querySelector<HTMLSelectElement>('#setting-fps');
+    const fpsValue = String(s.general.fps === 30 ? 30 : 60);
+    if (fpsSelect && fpsSelect.value !== fpsValue) {
+      fpsSelect.value = fpsValue;
+    }
+
+    const powerSave = panel.querySelector<HTMLInputElement>('#setting-power-save');
+    if (powerSave) powerSave.checked = Boolean(s.general.backgroundPowerSave);
+
+    const residentsSelect = panel.querySelector<HTMLSelectElement>('#setting-residents');
+    if (residentsSelect && residentsSelect.value !== s.general.residents) {
+      residentsSelect.value = s.general.residents;
+    }
+
+    const sound = panel.querySelector<HTMLInputElement>('#setting-sound');
+    if (sound) sound.checked = Boolean(s.general.soundOnFinish);
+
+    const notifications = panel.querySelector<HTMLInputElement>('#setting-browser-notifications');
+    if (notifications) notifications.checked = Boolean(s.general.browserNotifications);
   }
 
   private buildSectionHtml(sec: SettingsSection): string {
@@ -716,6 +802,7 @@ export class SettingsPanel {
 
   private renderGeneral(s: LandSettings): string {
     const scale = clampUiScale(s.general.uiScale);
+    const theme = resolveSyncedTheme(s);
     return `
       <div class="settings-section">
         <div class="settings-row">
@@ -724,9 +811,9 @@ export class SettingsPanel {
             <small>Системная или принудительно светлая либо тёмная</small>
           </div>
           <select id="setting-theme" data-setting="general.theme">
-            <option value="system" ${s.general.theme === 'system' ? 'selected' : ''}>Системная (по умолчанию)</option>
-            <option value="light" ${s.general.theme === 'light' ? 'selected' : ''}>Светлая</option>
-            <option value="dark" ${s.general.theme === 'dark' ? 'selected' : ''}>Тёмная</option>
+            <option value="system" ${theme === 'system' ? 'selected' : ''}>Системная (по умолчанию)</option>
+            <option value="light" ${theme === 'light' ? 'selected' : ''}>Светлая</option>
+            <option value="dark" ${theme === 'dark' ? 'selected' : ''}>Тёмная</option>
           </select>
         </div>
 
@@ -811,14 +898,19 @@ export class SettingsPanel {
         ? `<div class="chips-row">${caps.map((cap) => `<span class="badge default">${esc(CAPABILITY_LABEL[cap] ?? cap)}</span>`).join('')}</div>`
         : '';
 
-      const ollamaUrlHtml = ex === 'ollama'
+      const endpointHtml = ex === 'ollama'
         ? `
           <div class="constructor-field">
             <label for="provider-ollama-url">Адрес сервера Ollama</label>
             <input id="provider-ollama-url" type="url" data-provider-url="ollama" value="${esc(baseUrl)}" placeholder="${DEFAULT_OLLAMA_URL}" spellcheck="false" autocomplete="off" />
           </div>
         `
-        : '';
+        : `
+          <div class="constructor-field">
+            <label for="provider-path-${esc(ex)}">Путь к CLI вручную</label>
+            <input id="provider-path-${esc(ex)}" type="text" data-provider-override="${esc(ex)}" value="${esc(override)}" placeholder="Оставьте пустым для автоматического поиска" spellcheck="false" autocomplete="off" />
+          </div>
+        `;
 
       const scanHtml = scan
         ? `
@@ -865,11 +957,7 @@ export class SettingsPanel {
           ${info?.path ? `<div class="note">Найденный путь: <code class="provider-scan-path">${esc(info.path)}</code></div>` : ''}
           ${capsHtml}
           <div class="note">Установка: ${esc(meta.installHint[os])}</div>
-          <div class="constructor-field">
-            <label for="provider-path-${esc(ex)}">Путь к CLI вручную</label>
-            <input id="provider-path-${esc(ex)}" type="text" data-provider-override="${esc(ex)}" value="${esc(override)}" placeholder="Оставьте пустым для автоматического поиска" spellcheck="false" autocomplete="off" />
-          </div>
-          ${ollamaUrlHtml}
+          ${endpointHtml}
           ${scanHtml}
         </div>
       `;
@@ -1134,6 +1222,8 @@ export class SettingsPanel {
   private renderAbout(): string {
     const version = currentAppVersion();
     const repoHref = safeHref(REPO_URL);
+    const licenseHref = safeHref(`${REPO_URL}/blob/main/LICENSE`);
+    const noticeHref = safeHref(`${REPO_URL}/blob/main/NOTICE`);
     const donateHref = safeHref(DONATION_URL);
 
     return `
@@ -1144,13 +1234,23 @@ export class SettingsPanel {
             <span class="badge default">v${esc(version)}</span>
           </div>
           <div class="note">Локальная среда управления CLI-агентами и командными сценариями.</div>
+          <div class="note">${esc(COPYRIGHT_LABEL)}</div>
         </div>
 
         <div class="doctor-item">
           <div class="doctor-head">
             <strong>Лицензия</strong>
           </div>
-          <div class="note">GNU GPL-3.0-or-later (+ §7(b) Additional Terms)</div>
+          <div class="note">${esc(LICENSE_SUMMARY)}</div>
+          <div class="note">Программа распространяется без гарантий. Она свободно доступна для использования, изучения, изменения и распространения на условиях ${esc(LICENSE_SPDX)}.</div>
+          ${
+            licenseHref || noticeHref
+              ? `<div class="chips-row">
+                  ${licenseHref ? `<a class="btn small" href="${esc(licenseHref)}" target="_blank" rel="noopener noreferrer">${icon('external', 13)}<span>LICENSE</span></a>` : ''}
+                  ${noticeHref ? `<a class="btn small" href="${esc(noticeHref)}" target="_blank" rel="noopener noreferrer">${icon('external', 13)}<span>NOTICE</span></a>` : ''}
+                </div>`
+              : ''
+          }
         </div>
 
         <div class="doctor-item">
@@ -1167,9 +1267,10 @@ export class SettingsPanel {
 
         <div class="doctor-item">
           <div class="doctor-head">
-            <strong>Правила атрибуции для форков</strong>
+            <strong>Правила атрибуции и ссылка поддержки</strong>
           </div>
           <div class="note">При создании форка или распространении изменённой версии необходимо сохранять ссылку на оригинальный репозиторий, никнеймы авторов и ссылку для поддержки проекта.</div>
+          <div class="note">Сохранение ссылки поддержки (${esc(DONATION_URL)}) носит информационный и добровольный характер и не накладывает обязательств по оплате.</div>
         </div>
 
         <div class="chips-row">
@@ -1189,7 +1290,34 @@ export class SettingsPanel {
     this.el.addEventListener('input', this.onInput);
     this.el.addEventListener('change', this.onChange);
     this.el.addEventListener('keydown', this.onKeydown);
+    this.el.addEventListener('pointerdown', this.onPointerDown);
+    window.addEventListener('pointerup', this.onPointerEnd);
+    window.addEventListener('pointercancel', this.onPointerEnd);
+    window.addEventListener('blur', this.onPointerEnd);
+
+    if (typeof MutationObserver !== 'undefined' && typeof document !== 'undefined') {
+      this.themeObserver = new MutationObserver(() => {
+        if (this.destroyed) return;
+        const panel = this.sectionPanels.get('general');
+        if (panel) this.syncThemeSelect(panel, store.settings);
+      });
+      this.themeObserver.observe(document.documentElement, {
+        attributes: true,
+        attributeFilter: ['data-theme'],
+      });
+    }
   }
+
+  private readonly onPointerDown = (event: Event): void => {
+    const target = event.target;
+    if (target instanceof HTMLInputElement && target.dataset.setting === 'general.uiScale') {
+      this.draggingUiScale = true;
+    }
+  };
+
+  private readonly onPointerEnd = (): void => {
+    this.draggingUiScale = false;
+  };
 
   private readonly onKeydown = (event: KeyboardEvent): void => {
     const target = event.target instanceof HTMLElement ? event.target : null;
@@ -1233,6 +1361,9 @@ export class SettingsPanel {
     }
 
     if (target.dataset.setting) {
+      if (target.dataset.setting === 'general.uiScale') {
+        this.draggingUiScale = false;
+      }
       void this.handleSettingChange(target);
       return;
     }

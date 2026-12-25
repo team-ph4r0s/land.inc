@@ -247,7 +247,6 @@ export class MeetingPanel {
   setTeams(runs: TeamRun[], presets: WorkflowPreset[]): void {
     this.teamRuns = [...runs];
     store.setTeams(runs, presets);
-    this.render();
   }
 
   updateTeamRun(run: TeamRun): void {
@@ -806,7 +805,7 @@ export class MeetingPanel {
         <button type="button" class="btn small" data-folder-up disabled>Наверх</button>
         <button type="button" class="btn small primary" data-folder-select disabled>Выбрать эту папку</button>
       </div>
-      <p class="note" data-folder-path>${esc(this.cwd || 'Открываю каталог')}</p>
+      <p class="note" data-folder-path>${esc(this.cwd || 'Открываем каталог…')}</p>
       <div class="folder-list" data-folder-list><p class="note">Загрузка</p></div>
       ${this.projects.length ? `<div class="constructor-field"><span>Недавние проекты</span><div class="folder-list">
         ${this.projects.map((p) => `<button type="button" data-folder-quick="${esc(p)}">${icon('folder', 14)}<span>${esc(base(p))} (${esc(p)})</span></button>`).join('')}

@@ -54,10 +54,12 @@ export interface ShowModalOptions {
   onCancel?: () => void;
   dismissible?: boolean;
   className?: string;
+  /** Keep an already-open modal underneath instead of closing it first. */
+  stack?: boolean;
 }
 
 let modalSeq = 0;
-let activeDialog: { close: (reason?: 'programmatic' | 'cancel') => void } | null = null;
+const dialogStack: Array<{ close: (reason?: 'programmatic' | 'cancel') => void }> = [];
 
 function focusInitialElement(dialog: HTMLDialogElement, body: HTMLElement, footer: HTMLElement): void {
   const field = body.querySelector<HTMLElement>(
@@ -97,8 +99,12 @@ function buildModalActions(
 
 /** Show a native <dialog> modal with focus trap, Escape/backdrop handling, and focus restoration. */
 export function showModal(options: ShowModalOptions): { close: () => void; modal: HTMLElement } {
-  // Prevent duplicate stacked modals cleanly.
-  activeDialog?.close('programmatic');
+  if (!options.stack) {
+    // Prevent duplicate stacked modals cleanly.
+    for (const entry of [...dialogStack].reverse()) {
+      entry.close('programmatic');
+    }
+  }
 
   const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   const dismissible = options.dismissible ?? true;
@@ -143,9 +149,12 @@ export function showModal(options: ShowModalOptions): { close: () => void; modal
     }
   };
 
+  const dialogEntry = { close };
+
   const finalize = (): void => {
-    if (activeDialog?.close === close) {
-      activeDialog = null;
+    const idx = dialogStack.indexOf(dialogEntry);
+    if (idx !== -1) {
+      dialogStack.splice(idx, 1);
     }
     dialog.remove();
     if (opener && opener.isConnected) {
@@ -190,7 +199,7 @@ export function showModal(options: ShowModalOptions): { close: () => void; modal
   dialog.appendChild(card);
   document.body.appendChild(dialog);
 
-  activeDialog = { close };
+  dialogStack.push(dialogEntry);
   dialog.showModal();
   focusInitialElement(dialog, body, footer);
 
@@ -370,7 +379,7 @@ export function notifyDesktop(title: string, body: string): void {
   try {
     if (typeof Notification === 'undefined') return;
     if (Notification.permission !== 'granted') return;
-    new Notification(title, { body, icon: '/favicon.ico' });
+    new Notification(title, { body, icon: '/favicon.svg' });
   } catch {
     // Ignore notification errors in restricted browser contexts.
   }

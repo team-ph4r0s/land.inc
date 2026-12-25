@@ -1,3 +1,9 @@
+// Copyright (c) 2025-2026 Pharos Team (team-ph4r0s): ghostoftheeleven, Johnny-Wickky
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original repository: https://github.com/team-ph4r0s/land.inc
+// Support: https://app.lava.top/pharosteam
+// Subject to GPLv3 Section 7(b) Additional Terms (see LICENSE and NOTICE).
+
 import {
   EXECUTOR_IDS,
   type Access,
@@ -131,9 +137,9 @@ function readDismissedSupportMilestone(): number | 'forever' | null {
   }
 }
 
-function saveDismissedSupportMilestone(milestone: number): void {
+function saveDismissedSupport(value: number | 'forever'): void {
   try {
-    localStorage.setItem(SUPPORT_STORAGE_KEY, String(milestone));
+    localStorage.setItem(SUPPORT_STORAGE_KEY, String(value));
   } catch {
     // Storage may be unavailable in private browsing contexts.
   }
@@ -467,15 +473,15 @@ export class TaskBoardPanel {
 
     this.el.innerHTML = `
       <div class="board-toolbar">
-        <button type="button" data-browse>${icon('chat', 14)} Разговоры</button>
-        <button type="button" data-new>${icon('plus', 14)} Новая задача</button>
+        <button type="button" data-browse aria-pressed="true">${icon('chat', 14)} Разговоры</button>
+        <button type="button" data-new aria-pressed="false">${icon('plus', 14)} Новая задача</button>
       </div>
       <input class="conversation-search" type="search" placeholder="Найти разговор..." aria-label="Поиск разговоров" />
       <form class="task-form">
         <label>Проект
           <select name="project"></select>
         </label>
-        <input name="customPath" placeholder="Путь к папке проекта" hidden />
+        <input name="customPath" placeholder="Путь к папке проекта" aria-label="Путь к папке проекта" hidden />
         <button type="button" data-folder-open>${icon('folder', 14)} Обзор папок</button>
         <div class="folder-browser" hidden>
           <div class="folder-browser-head">
@@ -487,7 +493,7 @@ export class TaskBoardPanel {
           <button type="button" data-folder-select disabled>Выбрать эту папку</button>
         </div>
         <div class="field"><span data-executor-label>Кому</span>
-          <div class="seg" data-name="executor">${executorButtons}</div>
+          <div class="seg" data-name="executor" role="group" aria-label="Исполнитель">${executorButtons}</div>
         </div>
         <p class="note" data-note="executor" hidden></p>
         <div class="setup-card" data-setup-card hidden></div>
@@ -499,7 +505,7 @@ export class TaskBoardPanel {
         </details>
         <div class="constructor-field" id="board-model-mount"></div>
         <div class="field">Доступ
-          <div class="seg" data-name="access">
+          <div class="seg" data-name="access" role="group" aria-label="Режим доступа">
             <button type="button" data-value="read">Только чтение</button>
             <button type="button" data-value="write">Может править</button>
           </div>
@@ -518,7 +524,7 @@ export class TaskBoardPanel {
           <textarea name="prompt" rows="5" placeholder="Опишите задачу. Например: найди причину сбоя сборки и предложи исправление"></textarea>
         </label>
         <p class="note warn" data-selection-issue role="status" hidden></p>
-        <p class="error" hidden></p>
+        <p class="error" role="alert" hidden></p>
         <button type="submit" class="primary">${icon('send', 14)} Отправить задачу</button>
       </form>
       <div class="tasks">
@@ -667,12 +673,19 @@ export class TaskBoardPanel {
     });
 
     this.supportNotice.addEventListener('click', (e) => {
-      const dismissBtn = (e.target as HTMLElement).closest<HTMLButtonElement>('[data-act="dismiss-support"]');
+      const target = e.target as HTMLElement;
+      const dismissForeverBtn = target.closest<HTMLButtonElement>('[data-act="dismiss-support-forever"]');
+      if (dismissForeverBtn) {
+        saveDismissedSupport('forever');
+        this.supportNotice.hidden = true;
+        return;
+      }
+      const dismissBtn = target.closest<HTMLButtonElement>('[data-act="dismiss-support"]');
       if (!dismissBtn) return;
       const count = store.settings.general.completedTasksCount ?? 0;
       const milestone = supportMilestone(count);
       if (milestone !== null) {
-        saveDismissedSupportMilestone(milestone);
+        saveDismissedSupport(milestone);
       }
       this.supportNotice.hidden = true;
     });
@@ -1094,11 +1107,11 @@ export class TaskBoardPanel {
   private replyForm(t: Task): string {
     const r = this.reply!;
     const seg = (value: Access, label: string) =>
-      `<button type="button" data-act="reply-access" data-value="${value}" ${r.pending ? 'disabled' : ''} class="${r.access === value ? 'on' : ''}">${label}</button>`;
+      `<button type="button" data-act="reply-access" data-value="${value}" aria-pressed="${r.access === value ? 'true' : 'false'}" ${r.pending ? 'disabled' : ''} class="${r.access === value ? 'on' : ''}">${label}</button>`;
     return `<div class="reply">
-      <textarea rows="3" placeholder="Ответ агенту (он продолжит разговор и помнит задачу). Ctrl+Enter для отправки" ${r.pending ? 'disabled' : ''}>${esc(r.draft)}</textarea>
-      <div class="seg">${seg('read', 'Только чтение')}${seg('write', 'Может править')}</div>
-      ${r.error ? `<p class="error">${esc(r.error)}</p>` : ''}
+      <textarea rows="3" aria-label="Ответ или уточнение задачи" placeholder="Ответ агенту (он продолжит разговор и помнит задачу). Ctrl+Enter для отправки" ${r.pending ? 'disabled' : ''}>${esc(r.draft)}</textarea>
+      <div class="seg" role="group" aria-label="Режим доступа для ответа">${seg('read', 'Только чтение')}${seg('write', 'Может править')}</div>
+      ${r.error ? `<p class="error" role="alert">${esc(r.error)}</p>` : ''}
       <div class="task-actions"><button type="button" data-act="reply-send" ${r.pending ? 'disabled' : ''}>${
         r.pending ? 'Отправляется...' : `${icon('send', 14)} Отправить (${esc(providerShort(t.executor))})`
       }</button></div>
@@ -1116,7 +1129,11 @@ export class TaskBoardPanel {
   private setSeg(name: string, value: string): void {
     this.form
       .querySelectorAll<HTMLButtonElement>(`.seg[data-name="${name}"] button`)
-      .forEach((b) => b.classList.toggle('on', b.dataset.value === value));
+      .forEach((b) => {
+        const active = b.dataset.value === value;
+        b.classList.toggle('on', active);
+        b.setAttribute('aria-pressed', active ? 'true' : 'false');
+      });
   }
 
   private fillOptions(): void {
@@ -1389,7 +1406,12 @@ export class TaskBoardPanel {
 
     this.supportNotice.hidden = false;
     this.supportNotice.innerHTML = `
-      <span>${icon('heart', 14)} ${supportBody}</span>
+      <div style="display:flex;flex-direction:column;gap:0.25rem;min-width:0;">
+        <span>${icon('heart', 14)} ${supportBody}</span>
+        <div>
+          <button type="button" class="link" data-act="dismiss-support-forever" style="font-size:0.75rem;color:var(--muted);">Не показывать снова</button>
+        </div>
+      </div>
       <button type="button" class="support-dismiss" data-act="dismiss-support" aria-label="Скрыть уведомление">${icon('close', 14)}</button>
     `;
   }
@@ -1402,6 +1424,11 @@ export class TaskBoardPanel {
 
     this.form.hidden = !this.composing && groups.length > 0;
     this.list.hidden = this.composing;
+
+    const browseBtn = this.el.querySelector<HTMLButtonElement>('[data-browse]');
+    const newBtn = this.el.querySelector<HTMLButtonElement>('[data-new]');
+    if (browseBtn) browseBtn.setAttribute('aria-pressed', String(this.browsing && !this.composing));
+    if (newBtn) newBtn.setAttribute('aria-pressed', String(this.composing));
 
     const nav = this.list.querySelector<HTMLElement>('.conversation-list')!;
     nav.hidden = !this.browsing;

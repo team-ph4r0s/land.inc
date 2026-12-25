@@ -153,7 +153,8 @@ export class McpMenuComponent {
   };
 
   private readonly onDocKeyDown = (event: KeyboardEvent): void => {
-    if (!this.isOpen || event.key !== 'Escape') return;
+    if (!this.isOpen || event.isComposing || event.key !== 'Escape') return;
+    if (document.querySelector('dialog[open]')) return;
     event.preventDefault();
     event.stopPropagation();
     this.close(true);

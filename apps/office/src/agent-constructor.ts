@@ -613,9 +613,9 @@ export function openAgentConstructor(options: {
             <div class="constructor-field">
               <span>Температура рассуждений</span>
               <div class="seg" data-name="temperature" role="group" aria-label="Температура рассуждений">
-                <button type="button" data-value="strict" class="${currentAdvanced.temperature === 'strict' ? 'on' : ''}" aria-pressed="${currentAdvanced.temperature === 'strict' ? 'true' : 'false'}">Строгий (${TEMPERATURE.strict})</button>
-                <button type="button" data-value="balanced" class="${currentAdvanced.temperature === 'balanced' ? 'on' : ''}" aria-pressed="${currentAdvanced.temperature === 'balanced' ? 'true' : 'false'}">Сбалансированный (${TEMPERATURE.balanced})</button>
-                <button type="button" data-value="creative" class="${currentAdvanced.temperature === 'creative' ? 'on' : ''}" aria-pressed="${currentAdvanced.temperature === 'creative' ? 'true' : 'false'}">Свободный (${TEMPERATURE.creative})</button>
+                <button type="button" data-value="strict" class="${currentAdvanced.temperature === 'strict' ? 'on' : ''}" aria-pressed="${currentAdvanced.temperature === 'strict' ? 'true' : 'false'}">Строгая (${TEMPERATURE.strict})</button>
+                <button type="button" data-value="balanced" class="${currentAdvanced.temperature === 'balanced' ? 'on' : ''}" aria-pressed="${currentAdvanced.temperature === 'balanced' ? 'true' : 'false'}">Сбалансированная (${TEMPERATURE.balanced})</button>
+                <button type="button" data-value="creative" class="${currentAdvanced.temperature === 'creative' ? 'on' : ''}" aria-pressed="${currentAdvanced.temperature === 'creative' ? 'true' : 'false'}">Свободная (${TEMPERATURE.creative})</button>
               </div>
             </div>
 
@@ -1084,20 +1084,37 @@ export function openAgentConstructor(options: {
       label: 'Удалить',
       kind: 'danger',
       onClick: (m) => {
-        if (!window.confirm(`Удалить сотрудника «${profile.name}»?`)) return;
-        const requestId = randomId('agent-del');
-        const answer = store.expectAck(requestId);
-        if (!send({ type: 'agents.delete', id: profile.id, requestId })) {
-          showToast('Нет связи с демоном. Сотрудник не удалён.', 'bad');
-          return;
-        }
-        void answer.then((result) => {
-          if (!result.ok) {
-            showToast(result.message ?? 'Не удалось удалить сотрудника.', 'bad');
-            return;
-          }
-          showToast(`Сотрудник «${profile.name}» удалён`, 'info');
-          m.close();
+        showModal({
+          title: 'Удалить сотрудника?',
+          content: `<p>Профиль «${esc(profile.name)}» будет удалён из списка сотрудников. Это действие нельзя отменить.</p>`,
+          stack: true,
+          actions: [
+            {
+              label: 'Отмена',
+              onClick: (confirmModal) => confirmModal.close(),
+            },
+            {
+              label: 'Удалить',
+              kind: 'danger',
+              onClick: (confirmModal) => {
+                confirmModal.close();
+                const requestId = randomId('agent-del');
+                const answer = store.expectAck(requestId);
+                if (!send({ type: 'agents.delete', id: profile.id, requestId })) {
+                  showToast('Нет связи с демоном. Сотрудник не удалён.', 'bad');
+                  return;
+                }
+                void answer.then((result) => {
+                  if (!result.ok) {
+                    showToast(result.message ?? 'Не удалось удалить сотрудника.', 'bad');
+                    return;
+                  }
+                  showToast(`Сотрудник «${profile.name}» удалён`, 'info');
+                  m.close();
+                });
+              },
+            },
+          ],
         });
       },
     });

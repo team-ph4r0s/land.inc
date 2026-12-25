@@ -421,7 +421,7 @@ export function cliCommand(bin: string, name: string, packageName: string | read
 }
 
 function localAppDataDir(): string {
-  return process.env.LOCALAPPDATA ?? join(homedir(), 'AppData', 'Local');
+  return envAbsoluteDir(process.env.LOCALAPPDATA) ?? join(homedir(), 'AppData', 'Local');
 }
 
 function versionedBins(root: string, suffix: readonly string[]): string[] {
@@ -542,10 +542,15 @@ export function cliOnPath(name: string, packageName: string): Command | undefine
 }
 
 export function findAgy(pathOverride?: string, options: Omit<FindCliOptions, 'pathOverride'> = {}): Command | undefined {
+  const localAgyBin = join(localAppDataDir(), 'agy', 'bin');
   const installed = process.platform === 'win32'
-    ? join(localAppDataDir(), 'agy', 'bin', 'agy.exe')
-    : join(homedir(), '.local', 'bin', 'agy');
-  const candidates = [process.env.LAND_AGY_BIN, installed].filter((value): value is string => !!value);
+    ? [
+        join(localAgyBin, 'agy.exe'),
+        join(localAgyBin, 'agy.cmd'),
+        join(localAgyBin, 'agy'),
+      ]
+    : [join(homedir(), '.local', 'bin', 'agy')];
+  const candidates = [process.env.LAND_AGY_BIN, ...installed].filter((value): value is string => !!value);
   return findCli('agy', AGY_PACKAGES, candidates, verifyExecutableRunnable, {
     strictOverride: options.strictOverride ?? true,
     pathOverride,

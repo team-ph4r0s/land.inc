@@ -1,9 +1,22 @@
+// Copyright (c) 2025-2026 Pharos Team (team-ph4r0s): ghostoftheeleven, Johnny-Wickky
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original repository: https://github.com/team-ph4r0s/land.inc
+// Support: https://app.lava.top/pharosteam
+// Subject to GPLv3 Section 7(b) Additional Terms (see LICENSE and NOTICE).
+
 import type { ClientMessage, OfficeRelease, UpdateState } from '@land/protocol';
 import { icon, type IconName } from './icons';
-import { AUTHORS_LABEL, DONATION_URL, esc, formatDateTime, REPO_URL, safeHref } from './utils';
+import {
+  AUTHORS_LABEL,
+  DONATION_URL,
+  LICENSE_SUMMARY,
+  REPO_URL,
+  esc,
+  formatDateTime,
+  safeHref,
+} from './utils';
 
 const RELEASES_URL = `${REPO_URL}/releases`;
-const LICENSE_LABEL = 'GPL-3.0-or-later';
 const BUSY_PHASES: ReadonlySet<UpdateState['phase']> = new Set([
   'checking',
   'preparing',
@@ -187,7 +200,7 @@ function renderFooter(): string {
   return `<footer class="update-footer">
     ${releasesLink}
     ${supportBlock}
-    <p class="note">${esc(AUTHORS_LABEL)}. Лицензия ${esc(LICENSE_LABEL)}.</p>
+    <p class="note">${esc(AUTHORS_LABEL)}. Лицензия ${esc(LICENSE_SUMMARY)}.</p>
   </footer>`;
 }
 
@@ -231,8 +244,8 @@ export class UpdatePanel {
     }
 
     this.state = nextState;
-    if (nextState.phase !== 'available' && nextState.phase !== 'failed') {
-      this.confirm = false;
+    if ((nextState.phase !== 'available' && nextState.phase !== 'failed') || !nextState.available) {
+      this.setConfirm(false);
     }
     this.render();
   }
@@ -241,6 +254,38 @@ export class UpdatePanel {
     this.online = online;
     this.render();
   }
+
+  destroy(): void {
+    this.setConfirm(false);
+  }
+
+  private setConfirm(open: boolean): void {
+    if (this.confirm === open) return;
+    this.confirm = open;
+    if (open) {
+      document.addEventListener('keydown', this.handleConfirmEscape, true);
+    } else {
+      document.removeEventListener('keydown', this.handleConfirmEscape, true);
+    }
+  }
+
+  private dismissConfirm(): void {
+    this.setConfirm(false);
+    this.render();
+    this.el.querySelector<HTMLButtonElement>('[data-install]')?.focus({ preventScroll: true });
+  }
+
+  private handleConfirmEscape = (e: KeyboardEvent): void => {
+    if (!this.confirm || this.el.hidden || !this.el.isConnected) return;
+    if (this.el.closest('.drawer-backdrop')?.hasAttribute('hidden')) return;
+    if (document.querySelector('dialog[open]')) return;
+    if (e.isComposing || e.defaultPrevented) return;
+    if (e.key !== 'Escape' && e.key !== 'Esc' && e.code !== 'Escape') return;
+
+    e.preventDefault();
+    e.stopPropagation();
+    this.dismissConfirm();
+  };
 
   private reloadPage(): void {
     if (typeof window !== 'undefined' && typeof window.location?.reload === 'function') {
@@ -256,16 +301,18 @@ export class UpdatePanel {
       this.send({ type: 'updates.check' });
     });
     this.el.querySelector('[data-install]')?.addEventListener('click', () => {
-      this.confirm = true;
+      this.setConfirm(true);
       this.render();
+      this.el
+        .querySelector<HTMLButtonElement>('.update-confirm [data-cancel]')
+        ?.focus({ preventScroll: true });
     });
     this.el.querySelector('[data-cancel]')?.addEventListener('click', () => {
-      this.confirm = false;
-      this.render();
+      this.dismissConfirm();
     });
     this.el.querySelector('[data-confirm]')?.addEventListener('click', () => {
       if (release && this.online) {
-        this.confirm = false;
+        this.setConfirm(false);
         this.send({ type: 'updates.install', version: release.version, sha: release.sha });
         this.render();
       }
@@ -287,7 +334,7 @@ export class UpdatePanel {
       : '';
     const unmanagedNotice =
       !s?.managed && !s?.simulated
-        ? '<p class="note">Для установки из интерфейса запустите офис через npm run dev.</p>'
+        ? '<p class="note">Для установки из интерфейса запустите офис через npm start или npm run dev.</p>'
         : '';
 
     this.el.innerHTML = `<section class="update-panel">

@@ -28,7 +28,7 @@ import { mountShortcuts } from './shortcuts';
 import { store } from './store';
 import { notifyDesktop, playCompletionChime, showToast } from './ui-kit';
 import { icon } from './icons';
-import { esc } from './utils';
+import { esc, randomId } from './utils';
 import './style.css';
 
 type Theme = 'light' | 'dark';
@@ -503,7 +503,18 @@ if (themeBtn) {
   listen(themeBtn, 'click', () => {
     const next: Theme = currentTheme() === 'dark' ? 'light' : 'dark';
     persistTheme(next);
+    lastStoreTheme = next;
     applyTheme(next);
+    const nextSettings: LandSettings = {
+      ...store.settings,
+      general: { ...store.settings.general, theme: next },
+    };
+    store.setSettings(nextSettings);
+    sendMsg({
+      type: 'settings.update',
+      patch: { general: { theme: next } },
+      requestId: randomId('req'),
+    });
   });
 }
 
@@ -1011,6 +1022,7 @@ async function initScene(): Promise<void> {
       import('./scene'),
       import('./campus'),
     ]);
+    await import('pixi.js/unsafe-eval');
     if (disposed) return;
 
     const pixiApp = new pixiMod.Application();

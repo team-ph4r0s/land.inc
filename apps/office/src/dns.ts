@@ -182,9 +182,34 @@ export class DnsPanel {
   private online = false;
   private active = false;
   private destroyed = false;
+  private confirmOpener?: HTMLElement;
   private readonly onDnsOpen = (): void => {
     this.active = true;
     if (!this.state && !this.pending && this.online) this.request('read');
+  };
+  private readonly onConfirmKeydown = (e: KeyboardEvent): void => {
+    if (e.isComposing || e.defaultPrevented) return;
+    if (e.key !== 'Escape' && e.key !== 'Esc' && e.code !== 'Escape') return;
+    if (document.querySelector('dialog[open]')) return;
+    const pane = this.el.querySelector<HTMLElement>('[data-confirm]');
+    if (!pane || pane.hidden || !this.el.isConnected || this.el.closest('[hidden], .hidden')) {
+      this.detachConfirmEscape();
+      return;
+    }
+    const target = e.target;
+    if (
+      target instanceof Node &&
+      target !== document &&
+      target !== document.body &&
+      target !== document.documentElement &&
+      !this.el.contains(target)
+    ) {
+      return;
+    }
+
+    e.preventDefault();
+    e.stopPropagation();
+    this.dismissConfirm(true);
   };
 
   constructor(el: HTMLElement, send: (message: ClientMessage) => boolean) {
@@ -198,6 +223,8 @@ export class DnsPanel {
     if (this.destroyed) return;
     this.destroyed = true;
     this.active = false;
+    this.detachConfirmEscape();
+    this.confirmOpener = undefined;
     this.el.removeEventListener('dns-open', this.onDnsOpen);
   }
 
@@ -298,6 +325,8 @@ export class DnsPanel {
   }
 
   private render(): void {
+    this.detachConfirmEscape();
+    this.confirmOpener = undefined;
     const copy = this.copy();
     const adapter = this.adapter();
     const backup = this.state?.backups.find((b) => b.id === this.selected);
@@ -330,7 +359,7 @@ export class DnsPanel {
         <button type="button" class="btn btn-primary" data-apply>Просмотреть и применить</button>
         ${backup ? `<div class="dns-backup">
           <strong>Сохранено до первого изменения</strong>
-          <p>${esc(new Date(backup.at).toLocaleString())}</p>
+          <p>${esc(new Date(backup.at).toLocaleString('ru-RU'))}</p>
           <p>IPv4: ${esc(formatFamilySummary(backup.settings.ipv4, false, copy))}</p>
           <p>IPv6: ${esc(formatFamilySummary(backup.settings.ipv6, backup.settings.ipv6.mode === 'unknown' && unboundIpv6, copy))}</p>
           <button type="button" class="btn" data-restore>Восстановить прежние настройки</button>
@@ -396,10 +425,24 @@ export class DnsPanel {
     this.draft = nextDraft;
     this.dirty = true;
     this.lastProbes = undefined;
-    const confirmPane = this.el.querySelector<HTMLElement>('[data-confirm]');
-    if (confirmPane) confirmPane.hidden = true;
+    this.dismissConfirm(false);
     this.renderProbes();
     this.message('Настройки в полях ещё не применены.');
+  }
+
+  private detachConfirmEscape(): void {
+    document.removeEventListener('keydown', this.onConfirmKeydown, true);
+  }
+
+  private dismissConfirm(restoreFocus: boolean): void {
+    this.detachConfirmEscape();
+    const pane = this.el.querySelector<HTMLElement>('[data-confirm]');
+    if (pane) pane.hidden = true;
+    const opener = this.confirmOpener;
+    this.confirmOpener = undefined;
+    if (restoreFocus && opener?.isConnected) {
+      opener.focus({ preventScroll: true });
+    }
   }
 
   private confirm(op: 'apply' | 'restore'): void {
@@ -417,6 +460,7 @@ export class DnsPanel {
     const title = op === 'restore' ? 'Восстановление DNS' : 'Применение DNS';
     const note = this.state?.simulated ? copy.confirmSimulated : copy.confirmReal;
 
+    this.confirmOpener = this.el.querySelector<HTMLElement>(op === 'restore' ? '[data-restore]' : '[data-apply]') ?? undefined;
     pane.hidden = false;
     pane.innerHTML = `<strong>${title}: ${esc(adapter.name)}</strong>
       <p>IPv4: ${esc(formatFamilySummary(settings.ipv4, false, copy))}</p>
@@ -426,13 +470,16 @@ export class DnsPanel {
       <button type="button" class="btn" data-confirm-cancel>Отмена</button>`;
 
     pane.querySelector('[data-confirm-action]')?.addEventListener('click', () => {
-      pane.hidden = true;
+      this.dismissConfirm(false);
       this.request(op);
     });
     pane.querySelector('[data-confirm-cancel]')?.addEventListener('click', () => {
-      pane.hidden = true;
+      this.dismissConfirm(true);
     });
+    this.detachConfirmEscape();
+    document.addEventListener('keydown', this.onConfirmKeydown, true);
     this.buttons();
+    pane.querySelector<HTMLButtonElement>('[data-confirm-cancel]')?.focus({ preventScroll: true });
   }
 
   private request(op: Operation): void {

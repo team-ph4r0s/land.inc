@@ -56,7 +56,18 @@ export interface DoctorServiceOptions {
   daemonPort?: number;
   officePort?: number;
   providersCacheTtlMs?: number;
+  syntheticPaths?: boolean;
 }
+
+const SYNTHETIC_PROVIDER_PATHS: Readonly<Record<ProviderInfo['executor'], string>> = {
+  claude: 'demo://claude',
+  codex: 'demo://codex',
+  antigravity: 'demo://antigravity',
+  gemini: 'demo://gemini',
+  ollama: 'http://127.0.0.1:11434',
+};
+const SYNTHETIC_LAND_HOME = 'demo://land-home';
+const SYNTHETIC_PYTHON_PATH = 'demo://python3';
 
 interface PortSpec {
   readonly port: number;
@@ -116,10 +127,14 @@ function buildProviderInfo(
   verified: { ok: boolean; version?: string; error?: string } | undefined,
   status: ExecutorStatus | undefined,
   auth: AuthCheckResult | undefined,
+  syntheticPaths = false,
 ): ProviderInfo {
   const isHttp = executor.id === 'ollama';
   const capabilities = executor.capabilities?.();
-  const basePath = cmd ? (cmd.args[0] ?? cmd.command) : undefined;
+  const realPath = cmd ? (cmd.args[0] ?? cmd.command) : undefined;
+  const basePath = syntheticPaths
+    ? (isHttp ? SYNTHETIC_PROVIDER_PATHS.ollama : (realPath ? SYNTHETIC_PROVIDER_PATHS[executor.id] : undefined))
+    : realPath;
   const version = verified?.ok ? verified.version : undefined;
 
   let available: boolean;
@@ -150,13 +165,13 @@ function buildProviderInfo(
   };
 }
 
-function inspectProviderSync(executor: Executor): ProviderInfo {
+function inspectProviderSync(executor: Executor, syntheticPaths = false): ProviderInfo {
   try {
     const cmd = executor.command();
     const isHttp = executor.id === 'ollama';
     const verified = cmd ? verifyExecutableRunnable(cmd) : undefined;
     const status = isHttp || !cmd || verified?.ok ? executor.status() : undefined;
-    return buildProviderInfo(executor, cmd, verified, status, undefined);
+    return buildProviderInfo(executor, cmd, verified, status, undefined, syntheticPaths);
   } catch {
     return {
       executor: executor.id,
@@ -167,7 +182,7 @@ function inspectProviderSync(executor: Executor): ProviderInfo {
   }
 }
 
-async function inspectProviderAsync(executor: Executor): Promise<ProviderInfo> {
+async function inspectProviderAsync(executor: Executor, syntheticPaths = false): Promise<ProviderInfo> {
   try {
     const cmd = executor.command();
     const isHttp = executor.id === 'ollama';
@@ -182,9 +197,16 @@ async function inspectProviderAsync(executor: Executor): Promise<ProviderInfo> {
     const status = statusSettled.status === 'fulfilled' ? statusSettled.value : undefined;
     const auth = authSettled.status === 'fulfilled' ? authSettled.value : undefined;
     if (isHttp && !cmd && !status) {
-      return buildProviderInfo(executor, undefined, undefined, { available: false, models: [], note: 'Не удалось проверить сервер Ollama' }, auth);
+      return buildProviderInfo(
+        executor,
+        undefined,
+        undefined,
+        { available: false, models: [], note: 'Не удалось проверить сервер Ollama' },
+        auth,
+        syntheticPaths,
+      );
     }
-    return buildProviderInfo(executor, cmd, verified, status, auth);
+    return buildProviderInfo(executor, cmd, verified, status, auth, syntheticPaths);
   } catch {
     return {
       executor: executor.id,
@@ -252,8 +274,8 @@ async function checkPorts(daemonSpec: PortSpec, officeSpec: PortSpec): Promise<D
     return {
       id: 'ports',
       title: 'Порты',
-      status: 'fail',
-      detail: `Порты демона и офиса совпадают (${daemonSpec.port}). Задайте разные значения.`,
+      status: 'ok',
+      detail: `Единый порт ${daemonSpec.port} (сервер и интерфейс)`,
     };
   }
   const [daemonBusy, officeBusy] = await Promise.all([
@@ -304,7 +326,7 @@ function pythonCandidates(): Command[] {
   return resolved;
 }
 
-async function checkPython(): Promise<DoctorCheck> {
+async function checkPython(syntheticPaths = false): Promise<DoctorCheck> {
   let oldestFound: string | undefined;
   for (const candidate of pythonCandidates()) {
     try {
@@ -325,11 +347,12 @@ async function checkPython(): Promise<DoctorCheck> {
       if (!match) continue;
       const [major, minor] = match[1].split('.').map(Number);
       if (major > MIN_PYTHON_MAJOR || (major === MIN_PYTHON_MAJOR && minor >= MIN_PYTHON_MINOR)) {
+        const displayExecutable = syntheticPaths ? SYNTHETIC_PYTHON_PATH : executable;
         return {
           id: 'python',
           title: 'Python',
           status: 'ok',
-          detail: executable ? `Python ${match[1]} (${executable})` : `Python ${match[1]}`,
+          detail: displayExecutable ? `Python ${match[1]} (${displayExecutable})` : `Python ${match[1]}`,
         };
       }
       oldestFound ??= match[1];
@@ -519,6 +542,7 @@ export class DoctorService {
   private readonly daemonPort?: number;
   private readonly officePort?: number;
   private readonly providersCacheTtlMs: number;
+  private readonly syntheticPaths: boolean;
   private providersCache?: ProviderInfo[];
   private providersCachedAt = 0;
   private providersCacheHasAuth = false;
@@ -542,6 +566,7 @@ export class DoctorService {
     this.daemonPort = options.daemonPort;
     this.officePort = options.officePort;
     this.providersCacheTtlMs = options.providersCacheTtlMs ?? PROVIDERS_CACHE_TTL_MS;
+    this.syntheticPaths = options.syntheticPaths === true;
   }
 
   private hasFreshCache(): boolean {
@@ -553,7 +578,7 @@ export class DoctorService {
       return this.providersCache;
     }
     this.providersEpoch += 1;
-    this.providersCache = this.executors.map((executor) => inspectProviderSync(executor));
+    this.providersCache = this.executors.map((executor) => inspectProviderSync(executor, this.syntheticPaths));
     this.providersCachedAt = Date.now();
     this.providersCacheHasAuth = false;
     return this.providersCache;
@@ -567,7 +592,7 @@ export class DoctorService {
       return this.providersPending;
     }
     const epoch = ++this.providersEpoch;
-    const pending = Promise.allSettled(this.executors.map((executor) => inspectProviderAsync(executor)))
+    const pending = Promise.allSettled(this.executors.map((executor) => inspectProviderAsync(executor, this.syntheticPaths)))
       .then((settled) => settled.map((item, index): ProviderInfo => {
         if (item.status === 'fulfilled') return item.value;
         const executor = this.executors[index];
@@ -596,13 +621,14 @@ export class DoctorService {
   }
 
   private checkHome(): { check: DoctorCheck; writable: boolean } {
+    const displayHome = this.syntheticPaths ? SYNTHETIC_LAND_HOME : this.home;
     let probe: string | undefined;
     try {
       probe = mkdtempSync(join(this.home, '.doctor-'));
       writeFileSync(join(probe, 'probe'), '', { flag: 'wx' });
       return {
         writable: true,
-        check: { id: 'land-home', title: 'Права на папку данных', status: 'ok', detail: this.home },
+        check: { id: 'land-home', title: 'Права на папку данных', status: 'ok', detail: displayHome },
       };
     } catch {
       return {
@@ -611,7 +637,7 @@ export class DoctorService {
           id: 'land-home',
           title: 'Права на папку данных',
           status: 'fail',
-          detail: `Нет папки или прав на запись: ${this.home}`,
+          detail: `Нет папки или прав на запись: ${displayHome}`,
           fix: 'land-home',
         },
       };
@@ -653,7 +679,7 @@ export class DoctorService {
     const [providers, portsCheck, pythonCheck, gitCheck, npmCheck, networkCheck] = await Promise.all([
       this.providersAsync(true),
       checkPorts(daemonSpec, officeSpec),
-      checkPython(),
+      checkPython(this.syntheticPaths),
       checkGit(),
       checkNpm(),
       checkNetwork(),

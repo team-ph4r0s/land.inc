@@ -1,8 +1,17 @@
+// Copyright (c) 2025-2026 Pharos Team (team-ph4r0s): ghostoftheeleven, Johnny-Wickky
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Original repository: https://github.com/team-ph4r0s/land.inc
+// Support: https://app.lava.top/pharosteam
+// Subject to GPLv3 Section 7(b) Additional Terms (see LICENSE and NOTICE).
+
 import { EXECUTOR_IDS, type Executor } from '@land/protocol';
 
 export const DONATION_URL = 'https://app.lava.top/pharosteam';
 export const REPO_URL = 'https://github.com/team-ph4r0s/land.inc';
 export const AUTHORS_LABEL = 'Pharos Team (team-ph4r0s): ghostoftheeleven, Johnny-Wickky';
+export const COPYRIGHT_LABEL = 'Copyright (c) 2025-2026 Pharos Team (team-ph4r0s)';
+export const LICENSE_SPDX = 'GPL-3.0-or-later';
+export const LICENSE_SUMMARY = 'GNU GPL-3.0-or-later (+ §7(b) Additional Terms)';
 
 export type ClientOs = 'windows' | 'macos' | 'linux';
 
@@ -54,8 +63,9 @@ export function safeHref(raw: string): string | null {
   try {
     const parsed = new URL(trimmed);
     if (!ALLOWED_HREF_PROTOCOLS.has(parsed.protocol)) return null;
-    if ((parsed.protocol === 'http:' || parsed.protocol === 'https:') && !parsed.hostname) {
-      return null;
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      if (!parsed.hostname) return null;
+      if (parsed.username || parsed.password) return null;
     }
     if (parsed.protocol === 'mailto:' && !parsed.pathname) {
       return null;

@@ -34,10 +34,8 @@ const FAKE_CLAUDE_MODELS: readonly CatalogModel[] = [
 ];
 
 export const FAKE_CODEX_MODELS: ModelOption[] = [
-  { id: 'gpt-fake', label: 'GPT Fake', efforts: ['low', 'high'] },
-  { id: 'gpt-fake-2', label: 'GPT Fake 2' },
-  { id: 'gpt-5.3-codex', label: 'GPT-5.3 Codex', efforts: ['low', 'medium', 'high', 'xhigh'] },
   { id: 'gpt-5.4', label: 'GPT-5.4', efforts: ['low', 'medium', 'high', 'xhigh'] },
+  { id: 'gpt-5.3-codex', label: 'GPT-5.3 Codex', efforts: ['low', 'medium', 'high', 'xhigh'] },
   { id: 'o4-mini', label: 'o4-mini', efforts: ['low', 'medium', 'high'] },
 ];
 
@@ -321,16 +319,62 @@ class FakeOllamaExecutor extends OllamaExecutor {
   }
 }
 
+const SYNTHETIC_PROJECT_AGE_MS = 3_600_000;
+
+function syntheticProjects(): [string, number][] {
+  const now = Date.now();
+  return [
+    ['/workspace/atlas-web', now],
+    ['/workspace/northwind-cli', now - SYNTHETIC_PROJECT_AGE_MS],
+  ];
+}
+
+const FAKE_AUTH_RESULT: AuthCheckResult = { state: 'authenticated', detail: 'Тестовый режим' };
+
+class FakeClaudeExecutor extends ClaudeExecutor {
+  override projects(): [string, number][] {
+    return syntheticProjects();
+  }
+
+  override async checkAuthAsync(): Promise<AuthCheckResult> {
+    if (process.env.FAKE_SIGNED_OUT === '1' || process.env.FAKE_CLAUDE_SIGNED_OUT === '1') {
+      return super.checkAuthAsync();
+    }
+    return { ...FAKE_AUTH_RESULT };
+  }
+}
+
+class FakeCodexExecutor extends CodexExecutor {
+  override projects(): [string, number][] {
+    return syntheticProjects();
+  }
+
+  override async checkAuthAsync(): Promise<AuthCheckResult> {
+    return { ...FAKE_AUTH_RESULT };
+  }
+}
+
+class FakeAntigravityExecutor extends AntigravityExecutor {
+  override projects(): [string, number][] {
+    return syntheticProjects();
+  }
+
+  override async checkAuthAsync(): Promise<AuthCheckResult> {
+    return { ...FAKE_AUTH_RESULT };
+  }
+}
+
 /**
  * Fake executors for all five providers: Claude, Codex and Antigravity use the
- * real CLI executors pointed at local fake scripts, while Gemini and Ollama
+ * real CLI executors pointed at local fake scripts with synthetic `projects()`
+ * isolation (never reading local user directories), while Gemini and Ollama
  * stream deterministic in-memory responses with zero network or CLI requirements.
  */
 export function fakeExecutors(): Executor[] {
   return [
-    new ClaudeExecutor({ command: { command: process.execPath, args: [fake('fake-claude.mjs')] } }),
-    new CodexExecutor({ command: { command: process.execPath, args: [fake('fake-codex.mjs')] }, models: cloneModels(FAKE_CODEX_MODELS) }),
-    new AntigravityExecutor({ command: { command: process.execPath, args: [fake('fake-antigravity.mjs')] }, models: cloneModels(FAKE_ANTIGRAVITY_MODELS) }),
+    new FakeClaudeExecutor({ command: { command: process.execPath, args: [fake('fake-claude.mjs')] } }),
+    new FakeCodexExecutor({ command: { command: process.execPath, args: [fake('fake-codex.mjs')] }, models: cloneModels(FAKE_CODEX_MODELS) }),
+    new FakeAntigravityExecutor({ command: { command: process.execPath, args: [fake('fake-antigravity.mjs')] }, models: cloneModels(FAKE_ANTIGRAVITY_MODELS) }),
     new FakeGeminiExecutor({ models: cloneModels(FAKE_GEMINI_MODELS) }),
     new FakeOllamaExecutor({ models: cloneModels(FAKE_OLLAMA_MODELS) }),
   ];

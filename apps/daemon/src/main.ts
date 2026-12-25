@@ -1,8 +1,8 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { createReadStream, existsSync, readdirSync, realpathSync, statSync } from 'node:fs';
+import { createReadStream, existsSync, mkdirSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { mkdir, writeFile } from 'node:fs/promises';
-import { homedir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { DAEMON_PORT, type ClientMessage, type Executor, type ProviderInfo, type ScanCandidate, type ServerMessage } from '@land/protocol';
@@ -40,6 +40,21 @@ const MAX_HOOK_SESSIONS = 64;
 const MAX_COMPLETED_TASKS = 1_000_000;
 const BINARY_DOC_EXT_RE = /\.(docx|pdf|epub|xlsx)$/i;
 const MAX_PRECONVERT_ATTACHMENTS = 16;
+const FAKE_SCAN_CANDIDATES: readonly ScanCandidate[] = [
+  { executor: 'claude', path: '/usr/local/bin/claude', source: 'demo', works: true, version: '2.0.0' },
+  { executor: 'codex', path: '/usr/local/bin/codex', source: 'demo', works: true, version: '2.0.0' },
+  { executor: 'antigravity', path: '/usr/local/bin/agy', source: 'demo', works: true, version: '2.0.0' },
+  { executor: 'gemini', path: '/usr/local/bin/gemini', source: 'demo', works: true, version: '2.0.0' },
+  { executor: 'ollama', path: 'http://127.0.0.1:11434', source: 'demo', works: true, version: '0.6.0' },
+];
+const DEMO_ROOT = '/workspace';
+const DEMO_WORKSPACE_ROOT = resolve(tmpdir(), 'land-demo-workspaces');
+const DEMO_FOLDER_TREE: Readonly<Record<string, readonly string[]>> = {
+  '/workspace': ['/workspace/atlas-web', '/workspace/northwind-cli'],
+  '/workspace/atlas-web': ['/workspace/atlas-web/src', '/workspace/atlas-web/docs', '/workspace/atlas-web/tests'],
+  '/workspace/northwind-cli': ['/workspace/northwind-cli/src', '/workspace/northwind-cli/tests'],
+};
+const DEMO_SEGMENT_RE = /^[A-Za-z0-9._-]+$/;
 const DIST_ROOT = resolve(fileURLToPath(new URL('../../office/dist', import.meta.url)));
 const DIST_INDEX = join(DIST_ROOT, 'index.html');
 const MIME_TYPES: Record<string, string> = {
@@ -87,14 +102,14 @@ process.on('unhandledRejection', (reason) => {
 
 const store = new Store();
 
+// --fake-agents: tasks go to the fake CLIs from test/fakes and nothing is saved, for working on the UI without models.
+const fake = args.includes('--fake-agents');
 if (args.includes('--demo')) startDemo(store);
-if (!args.includes('--no-real')) {
+if (!args.includes('--no-real') && !fake) {
   new ClaudeAdapter(store).start();
   new CodexAdapter(store).start();
   new AntigravityAdapter(store).start();
 }
-// --fake-agents: tasks go to the fake CLIs from test/fakes and nothing is saved, for working on the UI without models.
-const fake = args.includes('--fake-agents');
 const dns = new DnsService(fake ? { backend: new FakeDnsBackend(), file: null } : { file: join(LAND_HOME, 'dns-backups.json') });
 if (fake) process.env.FAKE_DELAY_MS ??= '6000';
 const settings = new SettingsService(fake ? null : LAND_HOME);
@@ -113,7 +128,11 @@ const catalog = new ModelCatalogService(fake ? {
 catalogRef = catalog;
 const agents = new AgentService(catalog, fake ? null : join(LAND_HOME, 'agents.json'));
 const mcp = new McpService(MCP_RUNTIME_DIR, getSettings, () => broadcast({ type: 'mcp', mcp: mcp.status() }));
-const doctor = new DoctorService(LAND_HOME, executors, catalog, mcp);
+const doctor = new DoctorService(LAND_HOME, executors, catalog, mcp, {
+  daemonPort: port,
+  officePort,
+  ...(fake ? { syntheticPaths: true } : {}),
+});
 doctor.activeProcesses = () => board.activeCount();
 const session = new SessionToken();
 const supervisor = new ProcessSupervisor();
@@ -155,7 +174,7 @@ const runner = createTeamRunner(board, {
   file: fake ? null : join(LAND_HOME, 'team-runs.json'),
   agents: () => agents.list(),
   artifactsDir: () => getSettings().teams.artifactsDir || undefined,
-  onRun: (run) => broadcast({ type: 'team:updated', run }),
+  onRun: (run) => broadcast({ type: 'team:updated', run: toDisplayRun(run) }),
   presetStore: { list: () => settings.listPresets(), replace: (list) => settings.replacePresets(list) },
   onStage: (run, step, stage) => {
     // The bubble over the active character: the stage of its team step.
@@ -172,8 +191,14 @@ const runner = createTeamRunner(board, {
   },
 });
 const teamsMessage = (): Extract<ServerMessage, { type: 'teams' }> => ({
-  type: 'teams', runs: runner.list(),
+  type: 'teams',
+  runs: fake ? runner.list().map(toDisplayRun) : runner.list(),
   presets: runner.presets(),
+});
+const boardMessage = (refresh = false): Extract<ServerMessage, { type: 'board' }> => ({
+  type: 'board',
+  config: board.config(refresh),
+  tasks: fake ? board.list().map(toDisplayTask) : board.list(),
 });
 const updates = new UpdatesService((state) => broadcast({ type: 'updates', state }),
   () => !dns.changing && !board.list().some((t) => ['starting', 'running', 'cancelling'].includes(t.status)) && !team.list().some((t) => ['running', 'stopping'].includes(t.status)) && !runner.list().some((t) => ['running', 'stopping'].includes(t.status)), { fake });
@@ -243,6 +268,80 @@ function isReservedPath(pathname: string): boolean {
     || pathname === '/hook'
     || pathname === '/ws'
     || pathname.startsWith('/ws/');
+}
+
+function normalizeDemoPath(raw: string): string | null {
+  if (raw.includes('\0')) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return DEMO_ROOT;
+  const slashPath = trimmed.replace(/\\/g, '/').replace(/\/+/g, '/');
+  const stripped = slashPath.length > 1 ? slashPath.replace(/\/+$/, '') : slashPath;
+  if (stripped === '/' || stripped === DEMO_ROOT) return DEMO_ROOT;
+  if (!stripped.startsWith(`${DEMO_ROOT}/`)) return DEMO_ROOT;
+  const segments = stripped.slice(DEMO_ROOT.length + 1).split('/');
+  if (segments.some((seg) => !seg || seg === '.' || seg === '..' || !DEMO_SEGMENT_RE.test(seg))) {
+    return null;
+  }
+  return `${DEMO_ROOT}/${segments.join('/')}`;
+}
+
+function listSyntheticFolders(rawPath: unknown): { path: string; parent?: string; folders: string[] } {
+  if (rawPath !== undefined && typeof rawPath !== 'string') {
+    throw new Error('Укажите полный путь');
+  }
+  const normalized = normalizeDemoPath(rawPath ?? '');
+  if (!normalized) {
+    throw new Error('Укажите полный путь');
+  }
+  if (normalized === DEMO_ROOT) {
+    return { path: DEMO_ROOT, parent: undefined, folders: [...DEMO_FOLDER_TREE[DEMO_ROOT]] };
+  }
+  const parent = normalized.slice(0, normalized.lastIndexOf('/')) || DEMO_ROOT;
+  const children = Object.hasOwn(DEMO_FOLDER_TREE, normalized) ? DEMO_FOLDER_TREE[normalized] : [];
+  return { path: normalized, parent, folders: [...children] };
+}
+
+function mapDemoCwdIfSynthetic(rawCwd: unknown): string {
+  if (typeof rawCwd !== 'string' || rawCwd.includes('\0')) {
+    throw new Error('В демо-режиме укажите папку внутри /workspace');
+  }
+  const trimmed = rawCwd.trim();
+  if (trimmed.startsWith('//') || trimmed.startsWith('\\\\')) {
+    throw new Error('В демо-режиме доступны только папки внутри /workspace');
+  }
+  const slashPath = trimmed.replace(/\\/g, '/').replace(/\/+/g, '/');
+  const stripped = slashPath.length > 1 ? slashPath.replace(/\/+$/, '') : slashPath;
+  if (stripped !== DEMO_ROOT && !stripped.startsWith(`${DEMO_ROOT}/`)) {
+    throw new Error('В демо-режиме доступны только папки внутри /workspace');
+  }
+  const normalized = normalizeDemoPath(stripped);
+  if (!normalized) {
+    throw new Error('В демо-режиме укажите корректную папку внутри /workspace');
+  }
+  const relSegments = normalized === DEMO_ROOT ? [] : normalized.slice(DEMO_ROOT.length + 1).split('/');
+  const candidate = resolve(DEMO_WORKSPACE_ROOT, ...relSegments);
+  const safePath = sanitizeWorkspacePath(candidate, DEMO_WORKSPACE_ROOT);
+  mkdirSync(safePath, { recursive: true });
+  return safePath;
+}
+
+function toDisplayDemoCwd(realCwd: string): string {
+  const rel = relative(DEMO_WORKSPACE_ROOT, realCwd);
+  if (!rel) return DEMO_ROOT;
+  if (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return realCwd;
+  return `${DEMO_ROOT}/${rel.split(sep).join('/')}`;
+}
+
+function toDisplayTask<T extends { cwd: string }>(task: T): T {
+  if (!fake) return task;
+  const cwd = toDisplayDemoCwd(task.cwd);
+  return cwd === task.cwd ? task : { ...task, cwd };
+}
+
+function toDisplayRun<T extends { cwd: string }>(run: T): T {
+  if (!fake) return run;
+  const cwd = toDisplayDemoCwd(run.cwd);
+  return cwd === run.cwd ? run : { ...run, cwd };
 }
 
 function isInsideRoot(root: string, candidate: string): boolean {
@@ -359,6 +458,11 @@ const server = createServer((req, res) => {
     return;
   }
   if (req.method === 'POST' && url.pathname === '/hook') {
+    if (fake) {
+      req.resume();
+      res.writeHead(204).end();
+      return;
+    }
     let body = '';
     req.setEncoding('utf8');
     req.on('error', () => {
@@ -534,10 +638,10 @@ const reportCreatedTask = (ws: WebSocket, task: ReturnType<TaskBoard['create']>,
   if (task.status === 'failed') {
     if (requestId) send(ws, { type: 'task.rejected', requestId, message: task.result ?? 'Не удалось запустить задачу' });
   } else {
-    broadcast({ type: 'task', task: { ...task } });
+    broadcast({ type: 'task', task: toDisplayTask({ ...task }) });
     if (requestId) send(ws, { type: 'task.accepted', requestId });
   }
-  broadcast({ type: 'board', config: board.config(), tasks: board.list() });
+  broadcast(boardMessage());
 };
 
 let scanning: Promise<ScanCandidate[]> | undefined;
@@ -597,7 +701,7 @@ const settingsMessageAsync = async (refresh = false): Promise<ServerMessage> => 
 function publishModels(): void {
   board.invalidateConfig();
   broadcast({ type: 'models:updated', catalog: catalog.get() });
-  broadcast({ type: 'board', config: board.config(), tasks: board.list() });
+  broadcast(boardMessage());
 }
 
 async function refreshModels(refresh = false): Promise<void> {
@@ -611,7 +715,7 @@ wss.on('connection', (ws) => {
   aliveSockets.set(ws, true);
   ws.on('pong', () => { aliveSockets.set(ws, true); });
   send(ws, store.snapshot());
-  send(ws, { type: 'board', config: board.config(), tasks: board.list() });
+  send(ws, boardMessage());
   send(ws, { type: 'collabs', collabs: team.list() });
   send(ws, teamsMessage());
   send(ws, { type: 'updates', state: updates.state });
@@ -682,7 +786,9 @@ wss.on('connection', (ws) => {
         send(ws, { type: 'doctor', checks: await doctor.run(), at: Date.now() });
       } else if (msg.type === 'providers.scan') {
         // Clicks during a scan share it instead of starting more probes.
-        const candidates = await (scanning ??= scanAgents().finally(() => { scanning = undefined; }));
+        const candidates = fake
+          ? FAKE_SCAN_CANDIDATES.map((candidate) => ({ ...candidate }))
+          : await (scanning ??= scanAgents().finally(() => { scanning = undefined; }));
         const providers = await loadProviders(true);
         const broken = providers.filter((p) => !p.available).map((p) => p.executor);
         const picked = msg.apply ? pickOverrides(candidates, broken) : {};
@@ -729,34 +835,46 @@ wss.on('connection', (ws) => {
           }
         } catch (e) { send(ws, { type: 'dns.result', requestId: msg.requestId, error: (e as Error).message }); }
       } else if (msg.type === 'board.refresh') {
-        send(ws, { type: 'board', config: board.config(true), tasks: board.list() });
+        send(ws, boardMessage(true));
       } else if (msg.type === 'folders.list') {
         try {
-          if (msg.path !== undefined && (typeof msg.path !== 'string' || !isAbsolute(msg.path))) throw new Error('Укажите полный путь');
-          const path = resolve(msg.path ?? homedir());
-          const folders = readdirSync(path, { withFileTypes: true }).filter((entry) => {
-            const fullPath = join(path, entry.name);
-            if (entry.isDirectory()) return !isForbiddenPath(fullPath);
-            if (!entry.isSymbolicLink()) return false;
-            try { return statSync(fullPath).isDirectory() && !isForbiddenPath(fullPath); } catch { return false; }
-          }).map((entry) => join(path, entry.name)).sort((a, b) => a.localeCompare(b));
-          const parent = dirname(path);
-          send(ws, { type: 'folders', requestId: msg.requestId, path, parent: parent === path ? undefined : parent, folders });
+          if (fake) {
+            const result = listSyntheticFolders(msg.path);
+            send(ws, { type: 'folders', requestId: msg.requestId, ...result });
+          } else {
+            if (msg.path !== undefined && (typeof msg.path !== 'string' || !isAbsolute(msg.path))) throw new Error('Укажите полный путь');
+            const path = resolve(msg.path ?? homedir());
+            const folders = readdirSync(path, { withFileTypes: true }).filter((entry) => {
+              const fullPath = join(path, entry.name);
+              if (entry.isDirectory()) return !isForbiddenPath(fullPath);
+              if (!entry.isSymbolicLink()) return false;
+              try { return statSync(fullPath).isDirectory() && !isForbiddenPath(fullPath); } catch { return false; }
+            }).map((entry) => join(path, entry.name)).sort((a, b) => a.localeCompare(b));
+            const parent = dirname(path);
+            send(ws, { type: 'folders', requestId: msg.requestId, path, parent: parent === path ? undefined : parent, folders });
+          }
         } catch {
           send(ws, { type: 'folders', requestId: msg.requestId, error: 'Не удалось открыть папку. Проверьте путь и права доступа.' });
         }
       } else if (msg.type === 'task.create') {
         if (!record(msg.task)) throw new Error('Некорректная задача');
-        const preconverted = await preconvertTaskAttachments(msg.task);
+        const taskInput = fake
+          ? { ...msg.task, cwd: mapDemoCwdIfSynthetic(msg.task.cwd) }
+          : msg.task;
+        const preconverted = await preconvertTaskAttachments(taskInput);
         reportCreatedTask(
           ws,
-          board.create(msg.task, undefined, preconverted.size ? { preconvertedAttachments: preconverted } : undefined),
+          board.create(taskInput, undefined, preconverted.size ? { preconvertedAttachments: preconverted } : undefined),
           msg.requestId,
         );
       } else if (msg.type === 'team.create') {
-        team.startTeam(msg.task, msg.colleague, msg.planner);
+        if (!record(msg.task)) throw new Error('Некорректная задача');
+        const taskInput = fake
+          ? { ...msg.task, cwd: mapDemoCwdIfSynthetic(msg.task.cwd) }
+          : msg.task;
+        team.startTeam(taskInput, msg.colleague, msg.planner);
         if (msg.requestId) send(ws, { type: 'task.accepted', requestId: msg.requestId });
-        broadcast({ type: 'board', config: board.config(), tasks: board.list() });
+        broadcast(boardMessage());
       } else if (msg.type === 'task.reply') {
         reportCreatedTask(ws, board.reply(msg.taskId, { prompt: msg.prompt, access: msg.access, model: msg.model, effort: msg.effort }), msg.requestId);
       } else if (msg.type === 'artifact.save') {
@@ -767,16 +885,21 @@ wss.on('connection', (ws) => {
         const text = board.fullResult(task.id) ?? task.result ?? '';
         await mkdir(dirname(path), { recursive: true });
         await writeFile(path, msg.format === 'txt' ? text.replace(/```[a-z]*\n?/gi, '') : text, 'utf8');
-        send(ws, { type: 'artifact:saved', requestId: reqId, path });
-        ack(`Сохранено: ${path}`);
+        const displayPath = fake ? toDisplayDemoCwd(path) : path;
+        send(ws, { type: 'artifact:saved', requestId: reqId, path: displayPath });
+        ack(`Сохранено: ${displayPath}`);
       } else if (msg.type === 'team.start') {
-        runner.start(msg.run);
+        if (!record(msg.run)) throw new Error('Некорректный запуск команды');
+        const runInput = fake
+          ? { ...msg.run, cwd: mapDemoCwdIfSynthetic(msg.run.cwd) }
+          : msg.run;
+        runner.start(runInput);
         if (msg.requestId) send(ws, { type: 'task.accepted', requestId: msg.requestId });
-        broadcast({ type: 'board', config: board.config(), tasks: board.list() });
+        broadcast(boardMessage());
       } else if (msg.type === 'team.resume') {
         runner.resume(msg.id, msg.fromStep, msg.override);
         ack();
-        broadcast({ type: 'board', config: board.config(), tasks: board.list() });
+        broadcast(boardMessage());
       } else if (msg.type === 'team.stop') runner.stop(msg.id);
       else if (msg.type === 'preset.save' || msg.type === 'preset.delete') {
         if (msg.type === 'preset.save') runner.savePreset(msg.preset);
@@ -801,7 +924,7 @@ wss.on('connection', (ws) => {
 });
 store.on('message', broadcast);
 board.on('task', (task) => {
-  broadcast({ type: 'task', task });
+  broadcast({ type: 'task', task: toDisplayTask(task) });
   team.continueTeam(task);
   runner.onTask(task);
 });
@@ -812,7 +935,8 @@ if (fake)
     if (!task.agentId) return;
     const at = Date.now();
     const title = task.prompt.split('\n')[0].slice(0, 48);
-    store.update(task.agentId, { source: task.executor, title, cwd: task.cwd, project: basename(task.cwd), model: task.model, effort: task.effort, taskId: task.id }, at);
+    const displayCwd = toDisplayDemoCwd(task.cwd);
+    store.update(task.agentId, { source: task.executor, title, cwd: displayCwd, project: basename(displayCwd), model: task.model, effort: task.effort, taskId: task.id }, at);
     if (task.status === 'running') store.tool(task.agentId, 'Fake', task.access === 'write' ? 'write' : 'read', 'Работает над задачей', at);
     else if (['done', 'failed', 'cancelled'].includes(task.status)) store.turnEnd(task.agentId, at);
   });

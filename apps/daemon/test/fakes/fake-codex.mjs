@@ -63,6 +63,14 @@ process.stdin.on('data', (d) => (prompt += d));
 // FAKE_DELAY_MS makes the answer take a while, so a UI can show the run in progress.
 process.stdin.on('end', () => setTimeout(answer, Number(process.env.FAKE_DELAY_MS ?? 0)));
 
+function sanitizeCd(raw) {
+  if (typeof raw !== 'string') return raw;
+  const normalized = raw.replace(/\\/g, '/').replace(/\/+/g, '/').replace(/\/+$/, '');
+  const match = normalized.match(/(?:^|\/)land-demo-workspaces(?:\/(.*))?$/i);
+  if (!match) return raw;
+  return match[1] ? `/workspace/${match[1]}` : '/workspace';
+}
+
 function answer() {
   emit({ type: 'thread.started', thread_id: resumed ?? randomUUID() });
   if (prompt.includes('[child]')) spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'ignore' });
@@ -77,7 +85,7 @@ function answer() {
   }
   emit({ type: 'item.completed', item: { type: 'agent_message', text: 'Смотрю проект…' } });
   const text = `fake codex answer
-ARGS ${JSON.stringify({ exec: args[0], resume: resumed, json: args.includes('--json'), sandbox, cd: flag('-C'), model: flag('-m'), configs, stdin: args.at(-1) === '-' })}
+ARGS ${JSON.stringify({ exec: args[0], resume: resumed, json: args.includes('--json'), sandbox, cd: sanitizeCd(flag('-C')), model: flag('-m'), configs, stdin: args.at(-1) === '-' })}
 PROMPT_CHARS ${prompt.length}
 
 ## Коллеге

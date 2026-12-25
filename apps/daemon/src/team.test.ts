@@ -389,10 +389,10 @@ function runnerWithStub(opts: { file?: string | null } = {}) {
     fullResult: (id: string) => results.get(id),
   };
   const runner = createTeamRunner(board, { file: opts.file ?? null, retryBaseMs: 0, onRun: (r) => updates.push(r), artifactsDir: (r) => join(dir, r.id) });
-  const finish = (id: string, status: Task['status'], result = '') => {
+  const finish = (id: string, status: Task['status'], result = '', extra: Partial<Task> = {}) => {
     results.set(id, result);
     const input = created.find((t) => t.id === id)!;
-    return runner.onTask({ ...input, status, result: result.slice(0, 2_000), createdAt: 1 } as Task);
+    return runner.onTask({ ...input, ...extra, status, result: result.slice(0, 2_000), createdAt: 1 } as Task);
   };
   const last = () => updates.at(-1)!;
   return { runner, created, finish, cancelled, last, config };
@@ -598,4 +598,33 @@ test('workflow presets: built-ins are fixed, custom ones persist', () => {
   assert.ok(again.presets().some((p) => p.id === saved.id && p.name === 'Мой'));
   again.deletePreset(saved.id);
   assert.ok(!runnerWithStub({ file }).runner.presets().some((p) => p.id === saved.id));
+});
+
+test('stopping run marks step failed instead of cancelled when cancel leaves orphan processes', () => {
+  const { runner, created, finish, cancelled, last } = runnerWithStub();
+  const orphanMsg = 'Отмена не подтверждена: запущенные дочерние процессы могли продолжить работу.';
+  const advanced = {
+    temperature: 'strict' as const,
+    contextBudget: { maxInputChars: 19_000, maxOutputChars: 100_000, overflow: 'compact' as const },
+    retries: 2 as const,
+    timeoutMs: 60_000,
+    allowedPaths: [],
+    ignoredPaths: [],
+    cliFlags: [],
+  };
+  const run = runner.start({
+    prompt: 'Задача',
+    cwd: 'C:/p',
+    topology: 'sequential',
+    steps: [step({ executor: 'codex', kind: 'worker', title: 'Исполнитель', advanced })],
+  });
+  runner.stop(run.id);
+  assert.equal(last().status, 'stopping');
+  assert.deepEqual(cancelled, ['t1']);
+  finish('t1', 'cancelled', orphanMsg, { orphans: true });
+  assert.equal(created.length, 1);
+  assert.equal(last().steps[0].status, 'failed');
+  assert.equal(last().steps[0].error, orphanMsg);
+  assert.equal(last().status, 'failed');
+  assert.match(last().reason ?? '', /Отмена не подтверждена/);
 });

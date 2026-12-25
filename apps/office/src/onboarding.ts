@@ -12,6 +12,7 @@ import {
   detectOs,
   esc,
   providerLabel,
+  providerShort,
   randomId,
   type ClientOs,
 } from './utils';
@@ -47,6 +48,7 @@ const THEME_KEY = 'land-theme';
 const REPLAY_EVENT = 'land:replay-onboarding';
 const POPOVER_MARGIN_PX = 12;
 const POPOVER_GAP_PX = 12;
+const MAX_SCAN_RESULTS_SHOWN = 20;
 
 const OS_LABEL: Record<ClientOs, string> = {
   windows: 'Windows',
@@ -191,6 +193,52 @@ function buildProviderInstallDetailsHtml(os: ClientOs, readySet: ReadonlySet<Exe
   );
 }
 
+function buildScanResultsHtml(store: Store): string {
+  const scan = store.providerScan;
+  if (store.scanning || !scan) return '';
+
+  const candidates = scan.candidates;
+  if (candidates.length === 0) {
+    return (
+      `<div class="note" data-onb-scan-results role="status">` +
+      `Сканирование завершено: установленные CLI не найдены.` +
+      `</div>`
+    );
+  }
+
+  const visible = candidates.slice(0, MAX_SCAN_RESULTS_SHOWN);
+  const hiddenCount = candidates.length - visible.length;
+  const appliedCount = scan.applied.length;
+  const summary = appliedCount > 0
+    ? `Найдено CLI: ${candidates.length}, применено: ${appliedCount}`
+    : `Найдено CLI: ${candidates.length}`;
+
+  const rows = visible.map((candidate) => {
+    const statusLabel = candidate.works ? '' : ' (не запускается)';
+    return (
+      `<li style="display:flex;align-items:baseline;gap:0.375rem;min-width:0;font-size:0.75rem;line-height:1.35;">` +
+      `<strong style="flex-shrink:0;color:var(--ink);">${esc(providerShort(candidate.executor))}</strong>` +
+      `<code style="min-width:0;overflow-wrap:anywhere;background:var(--surface-2);color:var(--ink);">${esc(candidate.path)}</code>` +
+      (statusLabel ? `<span class="note" style="flex-shrink:0;">${esc(statusLabel)}</span>` : '') +
+      `</li>`
+    );
+  }).join('');
+
+  const overflowNote = hiddenCount > 0
+    ? `<div class="note">И ещё ${hiddenCount} (см. в разделе «Провайдеры»).</div>`
+    : '';
+
+  return (
+    `<div data-onb-scan-results role="status" style="display:flex;flex-direction:column;gap:0.25rem;margin-top:0.25rem;padding:0.5rem 0.625rem;border:1px solid var(--line);border-radius:var(--radius-xs);background:var(--panel);color:var(--ink);">` +
+    `<div class="note" style="font-weight:600;color:var(--ink-2);">${esc(summary)}</div>` +
+    `<ul style="list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:0.25rem;max-height:7.5rem;overflow-y:auto;">` +
+    rows +
+    `</ul>` +
+    overflowNote +
+    `</div>`
+  );
+}
+
 function buildProviderStepBodyHtml(
   store: Store,
   os: ClientOs,
@@ -217,6 +265,7 @@ function buildProviderStepBodyHtml(
     `<button type="button" class="btn small" data-onb-act="scan-cli"${store.scanning ? ' disabled' : ''}>${icon('search', 14)} ${esc(scanLabel)}</button>` +
     providersBtn +
     `</div>` +
+    buildScanResultsHtml(store) +
     buildProviderInstallDetailsHtml(os, readySet) +
     `</div>`
   );
@@ -488,7 +537,7 @@ export function createOnboarding(options: OnboardingOptions): OnboardingControll
   }
 
   function handleTourKeydown(event: KeyboardEvent): void {
-    if (!tourActive) return;
+    if (!tourActive || event.isComposing) return;
     if (event.key === 'Escape') {
       event.preventDefault();
       endTour(true);
@@ -702,6 +751,13 @@ export function createOnboarding(options: OnboardingOptions): OnboardingControll
         nextAction?.();
       },
     });
+
+    ctrl.modal.style.margin = 'auto';
+    ctrl.modal.style.width = 'min(32rem, calc(100vw - 3rem))';
+    ctrl.modal.style.maxWidth = 'calc(100vw - 3rem)';
+    ctrl.modal.style.maxHeight = 'calc(100dvh - 3rem)';
+    const modalCard = ctrl.modal.querySelector<HTMLElement>('.modal-card');
+    if (modalCard) modalCard.style.maxHeight = '100%';
 
     modalCtrl = ctrl;
     updateProviderStep();

@@ -3,12 +3,20 @@
   "private": true,
   "type": "module",
   "license": "GPL-3.0-or-later",
+  "author": "Pharos Team <https://github.com/team-ph4r0s>",
+  "contributors": [
+    "ghostoftheeleven",
+    "Johnny-Wickky"
+  ],
   "repository": {
     "type": "git",
     "url": "git+https://github.com/team-ph4r0s/land.inc.git",
     "directory": "apps/office"
   },
   "homepage": "https://github.com/team-ph4r0s/land.inc#readme",
+  "bugs": {
+    "url": "https://github.com/team-ph4r0s/land.inc/issues"
+  },
   "funding": {
     "type": "lava.top",
     "url": "https://app.lava.top/pharosteam"
