@@ -1,6 +1,7 @@
 import { readdirSync, statSync, existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, join, resolve, win32 } from 'node:path';
+import type { RateLimitWindow } from '@land/protocol';
 import type { Store } from '../store.ts';
 import { JsonlTail } from '../tail.ts';
 import { clip, commandOutcome, describeTool, testOutcome } from '../activity.ts';
@@ -45,6 +46,10 @@ function projectName(path: string): string {
  * ~/.codex/sessions/YYYY/MM/DD/ and indexes threads in ~/.codex/state_*.sqlite.
  * We find rollouts from both places and tail them.
  */
+export interface CodexAdapterOptions {
+  onQuota?: (windows: RateLimitWindow[]) => void;
+}
+
 export class CodexAdapter {
   private home = process.env.CODEX_HOME ?? join(homedir(), '.codex');
   private files = new Map<string, Tracked>();
@@ -54,9 +59,11 @@ export class CodexAdapter {
   private watching = false;
 
   private store: Store;
+  private onQuota?: (windows: RateLimitWindow[]) => void;
 
-  constructor(store: Store) {
+  constructor(store: Store, options: CodexAdapterOptions = {}) {
     this.store = store;
+    this.onQuota = options.onQuota;
   }
 
   start(): void {
@@ -207,6 +214,11 @@ export class CodexAdapter {
 
     // The agent went home after a quiet spell. Only real work brings it back, with the
     // metadata it had; bookkeeping (token counts, turn context) just updates what we know.
+    if (rec.type === 'event_msg' && p.type === 'token_count') {
+      const windows = parseCodexRateLimits(p.rate_limits);
+      if (windows.length > 0) this.onQuota?.(windows);
+      return;
+    }
     const missing = rec.type !== 'session_meta' && !this.store.has(id);
     if (missing && !wakesAgent(rec)) {
       if (rec.type === 'turn_context') t.metadata = { ...t.metadata, ...contextPatch(p) };
@@ -359,6 +371,29 @@ function looksImported(recs: Rec[]): boolean {
     if (r.type === 'event_msg' && asRecord(r.payload).type === 'task_complete') completedTurns++;
   }
   return completedTurns >= 2 && Number.isFinite(start) && Number.isFinite(end) && end - start >= 0 && end - start < 200;
+}
+
+function parseCodexRateLimits(raw: unknown): RateLimitWindow[] {
+  const rl = asRecord(raw);
+  const windows: RateLimitWindow[] = [];
+  for (const [slot, id, label] of [['primary', 'codex-5h', 'Окно 5 ч'], ['secondary', 'codex-7d', 'Неделя']] as const) {
+    const bucket = asRecord(rl[slot]);
+    const pct = bucket.used_percent;
+    if (typeof pct !== 'number' || !Number.isFinite(pct) || pct < 0) continue;
+    const rawReset = bucket.resets_at;
+    const resetsAt = typeof rawReset === 'number' && Number.isFinite(rawReset)
+      ? (rawReset < 1e12 ? rawReset * 1000 : rawReset)
+      : undefined;
+    windows.push({
+      id,
+      label,
+      usedPercent: Math.min(100, Math.round(pct)),
+      unit: 'percent',
+      ...(resetsAt !== undefined ? { resetsAt } : {}),
+      source: 'cli-live',
+    });
+  }
+  return windows;
 }
 
 function asRecord(value: unknown): Rec { return value && typeof value === 'object' && !Array.isArray(value) ? value as Rec : {}; }

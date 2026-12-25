@@ -33,6 +33,7 @@ const STRIPPED_ENV_KEYS = new Set(['CLAUDECODE', 'CLAUDE_CODE_ENTRYPOINT']);
 const AGY_PACKAGES = ['agy', '@google/agy', '@google/antigravity'] as const;
 const GEMINI_PACKAGES = ['@google/gemini-cli', 'gemini-cli', 'gemini'] as const;
 const OLLAMA_PACKAGES = ['ollama'] as const;
+const DEVIN_PACKAGES = ['devin'] as const;
 
 type VersionProbe = (command: string, args: string[], options: SpawnSyncOptionsWithStringEncoding) => SpawnSyncReturns<string>;
 type CommandProbe = (cmd: Command) => { ok: boolean; version?: string };
@@ -579,6 +580,34 @@ export function findOllama(pathOverride?: string, options: Omit<FindCliOptions, 
       ];
   const candidates = [process.env.LAND_OLLAMA_BIN, ...installed].filter((value): value is string => !!value);
   return findCli('ollama', OLLAMA_PACKAGES, candidates, verifyExecutableRunnable, {
+    strictOverride: options.strictOverride ?? true,
+    pathOverride,
+  });
+}
+
+export function findDevin(pathOverride?: string, options: Omit<FindCliOptions, 'pathOverride'> = {}): Command | undefined {
+  const home = homedir();
+  const installed = process.platform === 'win32'
+    ? [
+        join(localAppDataDir(), 'Programs', 'Devin', 'devin.exe'),
+        join(localAppDataDir(), 'devin', 'devin.exe'),
+        join(localAppDataDir(), 'devin', 'bin', 'devin.exe'),
+        join(home, '.local', 'bin', 'devin.exe'),
+      ]
+    : process.platform === 'darwin'
+      ? [
+          '/opt/homebrew/bin/devin',
+          '/usr/local/bin/devin',
+          '/Applications/Devin.app/Contents/Resources/bin/devin',
+          join(home, '.local', 'bin', 'devin'),
+        ]
+      : [
+          join(home, '.local', 'bin', 'devin'),
+          '/usr/local/bin/devin',
+          '/usr/bin/devin',
+        ];
+  const candidates = [process.env.LAND_DEVIN_BIN, ...installed].filter((value): value is string => !!value);
+  return findCli('devin', DEVIN_PACKAGES, candidates, verifyExecutableRunnable, {
     strictOverride: options.strictOverride ?? true,
     pathOverride,
   });

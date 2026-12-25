@@ -6,6 +6,7 @@ import { ClaudeExecutor } from './executors/claude.ts';
 import { CodexExecutor } from './executors/codex.ts';
 import { GeminiExecutor } from './executors/gemini.ts';
 import { OllamaExecutor } from './executors/ollama.ts';
+import { DevinExecutor } from './executors/devin.ts';
 import type {
   AuthCheckResult,
   Command,
@@ -16,6 +17,7 @@ import type {
   PreparedRun,
   RunResult,
 } from './executors/types.ts';
+import type { TaskUsage } from '@land/protocol';
 
 const fake = (name: string) => fileURLToPath(new URL(`../test/fakes/${name}`, import.meta.url));
 
@@ -54,6 +56,11 @@ const FAKE_OLLAMA_MODELS: readonly ModelOption[] = [
   { id: 'qwen2.5-coder:7b', label: 'qwen2.5-coder:7b' },
 ];
 
+const FAKE_DEVIN_MODELS: readonly ModelOption[] = [
+  { id: 'swe-2.1', label: 'SWE-2.1', efforts: ['low', 'medium', 'high', 'max'], defaultEffort: 'high' },
+  { id: 'swe-2.1-ultrafast', label: 'SWE-2.1 Ultrafast' },
+];
+
 function toCatalogModels(executor: CatalogModel['executor'], models: readonly ModelOption[]): CatalogModel[] {
   return models.map((model) => ({
     executor,
@@ -83,6 +90,7 @@ export const FAKE_CATALOG_MODELS: CatalogModel[] = [
   ...toCatalogModels('antigravity', FAKE_ANTIGRAVITY_MODELS),
   ...toCatalogModels('gemini', FAKE_GEMINI_MODELS),
   ...toCatalogModels('ollama', FAKE_OLLAMA_MODELS),
+  ...toCatalogModels('devin', FAKE_DEVIN_MODELS),
 ];
 
 function readFakeDelayMs(): number {
@@ -173,11 +181,19 @@ function createFakeHttpPreparedRun(spec: FakeStreamSpec): PreparedRun {
           schedule(() => finish({ ok: true, text: accumulated }), SLEEP_SENTINEL_MS, true);
           return;
         }
+        if (spec.prompt.includes('[429]')) {
+          finish({ ok: false, rateLimited: true, retryAfterMs: 30_000, text: 'Исчерпан лимит запросов (пауза ~30 с)' });
+          return;
+        }
         if (spec.prompt.includes('[fail]')) {
           finish({ ok: false, text: `fake ${spec.providerLabel.toLowerCase()}: boom` });
           return;
         }
 
+        const usage: TaskUsage = {
+          inputTokens: Math.max(120, Math.round(spec.prompt.length / 4)),
+          outputTokens: Math.max(60, Math.round(spec.responseText.length / 4)),
+        };
         const chunks = splitStreamChunks(spec.responseText);
         const stepMs = delayMs > 0 ? Math.max(10, Math.floor(delayMs / Math.max(1, chunks.length))) : 0;
         let index = 0;
@@ -185,7 +201,7 @@ function createFakeHttpPreparedRun(spec: FakeStreamSpec): PreparedRun {
         const emitNext = () => {
           if (settled) return;
           if (index >= chunks.length) {
-            finish({ ok: true, text: accumulated });
+            finish({ ok: true, text: accumulated, usage });
             return;
           }
           const chunk = chunks[index++];
@@ -197,7 +213,7 @@ function createFakeHttpPreparedRun(spec: FakeStreamSpec): PreparedRun {
             parser.onStreamDelta?.(clipped);
           }
           if (index >= chunks.length) {
-            finish({ ok: true, text: accumulated });
+            finish({ ok: true, text: accumulated, usage });
             return;
           }
           if (stepMs > 0) schedule(emitNext, stepMs);
@@ -235,7 +251,7 @@ class FakeGeminiExecutor extends GeminiExecutor {
   }
 
   override async checkAuthAsync(): Promise<AuthCheckResult> {
-    return { state: 'authenticated', detail: 'Тестовый режим Gemini' };
+    return { state: 'authenticated', authMode: 'subscription-cli', detail: 'Тестовый режим Gemini' };
   }
 
   override prepare(
@@ -287,7 +303,7 @@ class FakeOllamaExecutor extends OllamaExecutor {
   }
 
   override async checkAuthAsync(): Promise<AuthCheckResult> {
-    return { state: 'authenticated', detail: 'Тестовый локальный сервер Ollama' };
+    return { state: 'authenticated', authMode: 'local', detail: 'Тестовый локальный сервер Ollama' };
   }
 
   override prepare(
@@ -319,6 +335,56 @@ class FakeOllamaExecutor extends OllamaExecutor {
   }
 }
 
+class FakeDevinExecutor extends DevinExecutor {
+  override command(): Command | undefined {
+    return undefined;
+  }
+
+  override status(catalogModels?: ModelOption[]): ExecutorStatus {
+    const models = catalogModels?.length ? cloneModels(catalogModels) : cloneModels(FAKE_DEVIN_MODELS);
+    return { available: true, models };
+  }
+
+  override async statusAsync(catalogModels?: ModelOption[]): Promise<ExecutorStatus> {
+    return this.status(catalogModels);
+  }
+
+  override async checkAuthAsync(): Promise<AuthCheckResult> {
+    return { state: 'authenticated', authMode: 'subscription-cli', detail: 'Тестовый режим Devin CLI' };
+  }
+
+  override prepare(
+    task: Task,
+    onAgent: (agentId: string) => void,
+    resume?: string,
+    captureLimit = DEFAULT_CAPTURE_LIMIT,
+  ): PreparedRun {
+    if (!task.model || task.model.length > MAX_MODEL_ID_LENGTH || task.model.startsWith('-') || task.model.includes('\0')) {
+      throw new Error('Некорректный ID модели Devin');
+    }
+    const sessionId = resume ?? randomUUID();
+    const responseText = [
+      'fake devin answer',
+      `MODEL ${task.model}`,
+      ...(task.effort ? [`EFFORT ${task.effort}`] : []),
+      `ACCESS ${task.access}`,
+      `PROMPT_CHARS ${task.prompt.length}`,
+      '',
+      '## Коллеге',
+      `Сообщение от devin (${task.model}${task.effort ? ` ${task.effort}` : ''}, ${task.access})`,
+    ].join('\n');
+
+    return createFakeHttpPreparedRun({
+      providerLabel: 'Devin',
+      agentId: `devin:${sessionId}`,
+      prompt: task.prompt,
+      responseText,
+      captureLimit,
+      onAgent,
+    });
+  }
+}
+
 const SYNTHETIC_PROJECT_AGE_MS = 3_600_000;
 
 function syntheticProjects(): [string, number][] {
@@ -329,7 +395,7 @@ function syntheticProjects(): [string, number][] {
   ];
 }
 
-const FAKE_AUTH_RESULT: AuthCheckResult = { state: 'authenticated', detail: 'Тестовый режим' };
+const FAKE_AUTH_RESULT: AuthCheckResult = { state: 'authenticated', authMode: 'subscription-cli', detail: 'Тестовый режим' };
 
 class FakeClaudeExecutor extends ClaudeExecutor {
   override projects(): [string, number][] {
@@ -377,5 +443,6 @@ export function fakeExecutors(): Executor[] {
     new FakeAntigravityExecutor({ command: { command: process.execPath, args: [fake('fake-antigravity.mjs')] }, models: cloneModels(FAKE_ANTIGRAVITY_MODELS) }),
     new FakeGeminiExecutor({ models: cloneModels(FAKE_GEMINI_MODELS) }),
     new FakeOllamaExecutor({ models: cloneModels(FAKE_OLLAMA_MODELS) }),
+    new FakeDevinExecutor({ models: cloneModels(FAKE_DEVIN_MODELS) }),
   ];
 }

@@ -323,6 +323,17 @@ export function geminiModels(home = join(homedir(), '.gemini')): CatalogModel[] 
   return [...models.values()];
 }
 
+const DEVIN_EFFORTS = ['low', 'medium', 'high', 'max'] as const;
+const DEVIN_BUILTINS: readonly CatalogModel[] = [
+  { ...model('devin', 'builtin', 'swe-2.1', 'SWE-2.1', DEVIN_EFFORTS), defaultEffort: 'high' },
+  { ...model('devin', 'builtin', 'swe-2.1-ultrafast', 'SWE-2.1 Ultrafast'), badges: ['fast'] },
+  { ...model('devin', 'builtin', 'swe2', 'SWE-2', ['medium', 'high', 'max']), badges: ['reasoning', 'alias'] },
+];
+
+export function devinModels(): CatalogModel[] {
+  return DEVIN_BUILTINS.map(cloneModel);
+}
+
 export interface OllamaDiscoveryResult {
   models: CatalogModel[];
   note?: string;
@@ -442,6 +453,7 @@ export class ModelCatalogService {
         ...codex,
         ...fallback.values(),
         ...geminiModels(this.options.geminiHome),
+        ...devinModels(),
       ],
       scannedAt: Date.now(),
       notes: {},

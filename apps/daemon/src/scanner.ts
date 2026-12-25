@@ -324,6 +324,16 @@ export function places(executor: Executor, env: NodeJS.ProcessEnv = process.env,
     if (win) add('Ollama', 2, join(local, 'Programs', 'Ollama'));
     else if (mac) add('Ollama', 2, '/Applications/Ollama.app/Contents/Resources');
     if (!win) add('Ollama', 0, '/usr/local/bin', '/opt/homebrew/bin');
+  } else if (executor === 'devin') {
+    if (win) {
+      add('Devin CLI', 2, join(local, 'Programs', 'Devin'), join(local, 'devin'));
+      add('Devin CLI', 0, join(home, '.local', 'bin'));
+    } else if (mac) {
+      add('Devin CLI', 3, '/Applications/Devin.app/Contents/Resources/bin');
+      add('Devin CLI', 0, '/opt/homebrew/bin', '/usr/local/bin', join(home, '.local', 'bin'));
+    } else {
+      add('Devin CLI', 0, join(home, '.local', 'bin'), '/usr/local/bin', '/usr/bin');
+    }
   }
   return list;
 }

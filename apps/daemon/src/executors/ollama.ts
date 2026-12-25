@@ -1,4 +1,4 @@
-import type { ModelOption, Task } from '@land/protocol';
+import type { ModelOption, Task, TaskUsage } from '@land/protocol';
 import { record } from '../json-store.ts';
 import { findOllama } from './files.ts';
 import type {
@@ -361,10 +361,11 @@ export class OllamaExecutor implements Executor {
     }
     const snap = await this.probe(baseUrl);
     if (snap.reachable) {
-      return { state: 'authenticated', detail: 'Локальный сервер Ollama без ключа' };
+      return { state: 'authenticated', authMode: 'local', detail: 'Локальный сервер Ollama без ключа' };
     }
     return {
       state: 'unknown',
+      authMode: 'local',
       detail: snap.error ?? `Сервер Ollama недоступен (${baseUrl})`,
     };
   }
@@ -473,6 +474,7 @@ async function runOllamaChat(params: ChatRunParams): Promise<void> {
 
   const pendingLimit = Math.max(1_000_000, params.captureLimit * 4);
   let pending = '';
+  let usage: TaskUsage | undefined;
 
   const handleLine = (line: string): RunResult | undefined => {
     const trimmed = line.trim();
@@ -494,6 +496,20 @@ async function runOllamaChat(params: ChatRunParams): Promise<void> {
     const message = record(obj.message);
     if (typeof message?.content === 'string' && message.content.length > 0) {
       params.onChunk(message.content);
+    }
+    if (obj.done === true) {
+      const inputTokens = typeof obj.prompt_eval_count === 'number' && Number.isFinite(obj.prompt_eval_count) && obj.prompt_eval_count >= 0
+        ? obj.prompt_eval_count
+        : undefined;
+      const outputTokens = typeof obj.eval_count === 'number' && Number.isFinite(obj.eval_count) && obj.eval_count >= 0
+        ? obj.eval_count
+        : undefined;
+      if (inputTokens !== undefined || outputTokens !== undefined) {
+        usage = {
+          ...(inputTokens !== undefined ? { inputTokens } : {}),
+          ...(outputTokens !== undefined ? { outputTokens } : {}),
+        };
+      }
     }
     return undefined;
   };
@@ -557,7 +573,7 @@ async function runOllamaChat(params: ChatRunParams): Promise<void> {
         finish({ ok: false, text: 'Запрос к Ollama отменён' });
         return;
       }
-      finish({ ok: true, text: params.getText() });
+      finish({ ok: true, text: params.getText(), ...(usage ? { usage } : {}) });
     } finally {
       reader.releaseLock();
     }

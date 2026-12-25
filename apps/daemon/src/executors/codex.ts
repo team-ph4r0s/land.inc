@@ -2,7 +2,7 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { readdirSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { ALLOWED_CLI_FLAGS, type ModelOption, type Task } from '@land/protocol';
+import { ALLOWED_CLI_FLAGS, type ModelOption, type RateLimitWindow, type Task, type TaskUsage } from '@land/protocol';
 import { cliFailureFromError, stripAnsi } from '../ansi.ts';
 import { record } from '../json-store.ts';
 import { codexModels } from '../model-catalog.ts';
@@ -117,18 +117,25 @@ function tomlString(value: string): string {
   return value.replace(/[\r\n]/g, '').replace(/\\/g, '\\\\').replace(/"/g, '\\"');
 }
 
+function detectEnvOrFileAuthMode(): 'api-key' | 'subscription-cli' | undefined {
+  if (process.env.OPENAI_API_KEY?.trim() || process.env.CODEX_API_KEY?.trim()) return 'api-key';
+  return isRegularFile(join(codexHome(), 'auth.json')) ? 'subscription-cli' : undefined;
+}
+
 function hasEnvOrFileAuth(): boolean {
-  if (process.env.OPENAI_API_KEY?.trim() || process.env.CODEX_API_KEY?.trim()) return true;
-  return isRegularFile(join(codexHome(), 'auth.json'));
+  return detectEnvOrFileAuthMode() !== undefined;
 }
 
 function classifyLoginStatus(code: number | null, stdout: string, stderr: string): AuthCheckResult {
   const combined = stripAnsi(`${stdout}\n${stderr}`).trim();
   if (code !== 0 && UNSUPPORTED_SUBCOMMAND_PATTERN.test(combined)) return { state: 'unknown' };
   if (LOGGED_OUT_PATTERN.test(combined)) {
-    return { state: 'unauthenticated', detail: 'Codex CLI не авторизован. Выполните codex login' };
+    return { state: 'unauthenticated', authMode: 'unknown', detail: 'Codex CLI не авторизован. Выполните codex login' };
   }
-  if (code === 0 && LOGGED_IN_PATTERN.test(combined)) return { state: 'authenticated' };
+  if (code === 0 && LOGGED_IN_PATTERN.test(combined)) {
+    const authMode = /api\s*key/i.test(combined) ? 'api-key' : 'subscription-cli';
+    return { state: 'authenticated', authMode };
+  }
   return { state: 'unknown' };
 }
 
@@ -313,7 +320,8 @@ export class CodexExecutor implements Executor {
   }
 
   async checkAuthAsync(): Promise<AuthCheckResult> {
-    if (hasEnvOrFileAuth()) return { state: 'authenticated' };
+    const envMode = detectEnvOrFileAuthMode();
+    if (envMode) return { state: 'authenticated', authMode: envMode };
     const cmd = this.command();
     if (!cmd) return { state: 'unknown', detail: missingCliNote() };
     const key = [cmd.command, ...cmd.args].join('\0');
@@ -450,6 +458,40 @@ function jsonEvents(onAgent: (agentId: string) => void, captureLimit: number): O
   let streamEmit: ((delta: string) => void) | undefined;
   let hasStreamed = false;
   let deltaBuffer = '';
+  let usage: TaskUsage | undefined;
+  const rateLimitWindows: RateLimitWindow[] = [];
+
+  const nonNeg = (v: unknown): number | undefined =>
+    typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : undefined;
+
+  const captureUsageAndLimits = (ev: Record<string, unknown>, msg?: Record<string, unknown>) => {
+    const u = record(ev.usage) ?? record(msg?.usage);
+    if (u) {
+      const inputTokens = nonNeg(u.input_tokens);
+      const outputTokens = nonNeg(u.output_tokens);
+      const cachedTokens = nonNeg(u.cached_input_tokens ?? u.cached_tokens);
+      if (inputTokens !== undefined || outputTokens !== undefined || cachedTokens !== undefined) {
+        usage = {
+          ...(inputTokens !== undefined ? { inputTokens } : {}),
+          ...(outputTokens !== undefined ? { outputTokens } : {}),
+          ...(cachedTokens !== undefined ? { cachedTokens } : {}),
+        };
+      }
+    }
+    const rl = record(ev.rate_limits) ?? record(msg?.rate_limits);
+    if (!rl) return;
+    for (const [slot, id, label] of [['primary', 'codex-5h', 'Окно 5 ч'], ['secondary', 'codex-7d', 'Неделя']] as const) {
+      const bucket = record(rl[slot]);
+      const pct = nonNeg(bucket?.used_percent);
+      if (pct === undefined) continue;
+      const rawReset = nonNeg(bucket?.resets_at);
+      const resetsAt = rawReset !== undefined ? (rawReset < 1e12 ? rawReset * 1000 : rawReset) : undefined;
+      const win: RateLimitWindow = { id, label, usedPercent: Math.min(100, Math.round(pct)), unit: 'percent', ...(resetsAt !== undefined ? { resetsAt } : {}), source: 'cli-live' };
+      const idx = rateLimitWindows.findIndex((w) => w.id === id);
+      if (idx >= 0) rateLimitWindows[idx] = win;
+      else rateLimitWindows.push(win);
+    }
+  };
 
   const turnMessages: string[] = [];
   const messageIndexById = new Map<string, number>();
@@ -590,6 +632,7 @@ function jsonEvents(onAgent: (agentId: string) => void, captureLimit: number): O
     error = undefined;
     transientError = undefined;
     turnFailed = false;
+    captureUsageAndLimits(ev, msg);
     flushUncommittedDeltas();
     const rawLast = typeof ev.last_agent_message === 'string'
       ? ev.last_agent_message
@@ -678,6 +721,11 @@ function jsonEvents(onAgent: (agentId: string) => void, captureLimit: number): O
       return;
     }
 
+    if (evType === 'token_count' || msgType === 'token_count') {
+      captureUsageAndLimits(ev, msg);
+      return;
+    }
+
     if (evType === 'turn.completed' || evType === 'task_complete' || msgType === 'task_complete') {
       handleTurnCompleted(ev, msg);
       return;
@@ -711,28 +759,33 @@ function jsonEvents(onAgent: (agentId: string) => void, captureLimit: number): O
     finish(code, _stdout, stderr) {
       feed('\n'); // the last line may lack a newline
       if (!final) flushUncommittedDeltas();
+      const telemetry = {
+        ...(usage ? { usage } : {}),
+        ...(rateLimitWindows.length > 0 ? { rateLimitWindows: [...rateLimitWindows] } : {}),
+      };
       if (code === 0 && !error) {
         const text = (final ?? joinTurnMessages() ?? last)?.trim();
-        if (text) return { ok: true, text: text.slice(-captureLimit) };
+        if (text) return { ok: true, text: text.slice(-captureLimit), ...telemetry };
         const stderrText = stripAnsi(stderr).trim();
         const recognized = cliFailureFromError('codex', transientError, stderrText);
-        if (recognized) return recognized;
+        if (recognized) return { ...recognized, ...telemetry };
         const reason = (stderrText || (transientError ? stripAnsi(transientError).trim() : '')).slice(-MAX_ERROR_CHARS);
         return {
           ok: false,
           text: reason
             ? `Codex завершился без ответа: ${reason}`
             : 'Codex завершился без текстового ответа',
+          ...telemetry,
         };
       }
       const failureError = error ?? (code !== 0 ? transientError : undefined);
       const recognized = cliFailureFromError('codex', failureError, stderr);
-      if (recognized) return recognized;
+      if (recognized) return { ...recognized, ...telemetry };
       if (failureError) {
-        return { ok: false, text: stripAnsi(failureError).trim().slice(-MAX_ERROR_CHARS) || `Код выхода ${code}` };
+        return { ok: false, text: stripAnsi(failureError).trim().slice(-MAX_ERROR_CHARS) || `Код выхода ${code}`, ...telemetry };
       }
       // stdout is the JSON event stream; the reason for a crash is on stderr.
-      return { ok: false, text: (stripAnsi(stderr).trim() || joinTurnMessages() || last || '').slice(-MAX_ERROR_CHARS) || `Код выхода ${code}` };
+      return { ok: false, text: (stripAnsi(stderr).trim() || joinTurnMessages() || last || '').slice(-MAX_ERROR_CHARS) || `Код выхода ${code}`, ...telemetry };
     },
   };
 

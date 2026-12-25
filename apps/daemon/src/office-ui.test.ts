@@ -200,8 +200,8 @@ test('detectOs identifies windows, macos and linux from userAgent and platform',
   assert.equal(detectOs('', ''), 'linux');
 });
 
-test('PROVIDER_META covers all 5 EXECUTOR_IDS with labels and install hints for all 3 OSes', () => {
-  const expected: Executor[] = ['claude', 'codex', 'antigravity', 'gemini', 'ollama'];
+test('PROVIDER_META covers all 6 EXECUTOR_IDS with labels and install hints for all 3 OSes', () => {
+  const expected: Executor[] = ['claude', 'codex', 'antigravity', 'gemini', 'ollama', 'devin'];
   assert.deepEqual([...EXECUTOR_IDS], expected);
   assert.deepEqual(Object.keys(PROVIDER_META).sort(), [...expected].sort());
 

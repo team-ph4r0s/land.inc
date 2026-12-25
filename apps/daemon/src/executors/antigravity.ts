@@ -4,7 +4,7 @@ import { homedir } from 'node:os';
 import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { ALLOWED_CLI_FLAGS, type ModelOption, type Task } from '@land/protocol';
+import { ALLOWED_CLI_FLAGS, type ModelOption, type Task, type TaskUsage } from '@land/protocol';
 import { findAgy, mtime, sanitizedChildEnv } from './files.ts';
 import { cliFailure, cliFailureFromError, stripAnsi } from '../ansi.ts';
 import { record } from '../json-store.ts';
@@ -120,7 +120,7 @@ function appendExtraArgs(baseArgs: string[], extras?: PrepareExtras): string[] {
 function parseModelsProbeOutput(stdout: string, stderr: string): ProbeResult {
   const models = parseAgyModels(stdout).map(({ id, label, efforts }) => ({ id, label, efforts }));
   if (models.length > 0) {
-    return { ok: true, models, auth: { state: 'authenticated' } };
+    return { ok: true, models, auth: { state: 'authenticated', authMode: 'subscription-cli' } };
   }
   const failure = cliFailure('agy', stdout, stderr);
   const note = failure?.text ?? NO_MODELS_NOTE;
@@ -444,12 +444,23 @@ function events(onAgent: (id: string) => void, captureLimit: number): OutputPars
       const status = String(result?.status ?? '').toUpperCase();
       const error = typeof result?.error === 'string' ? result.error : undefined;
       const hasError = !!error?.trim();
+      const u = record(result?.usage);
+      const nonNeg = (v: unknown): number | undefined =>
+        typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : undefined;
+      const inTok = nonNeg(u?.input_tokens ?? u?.prompt_tokens);
+      const outTok = nonNeg(u?.output_tokens ?? u?.completion_tokens);
+      const usage: TaskUsage | undefined = inTok !== undefined || outTok !== undefined
+        ? { ...(inTok !== undefined ? { inputTokens: inTok } : {}), ...(outTok !== undefined ? { outputTokens: outTok } : {}) }
+        : undefined;
+      const telemetry = usage ? { usage } : {};
       if (code === 0 && !hasError && (!status || status === 'SUCCESS')) {
-        if (responseText.trim().length > 0) return { ok: true, text: responseText };
-        if (partialText.trim().length > 0) return { ok: true, text: partialText };
+        if (responseText.trim().length > 0) return { ok: true, text: responseText, ...telemetry };
+        if (partialText.trim().length > 0) return { ok: true, text: partialText, ...telemetry };
       }
-      return cliFailureFromError('agy', error, stderr)
-        ?? { ok: false, text: stripAnsi(error ?? stderr).trim().slice(-ERROR_TAIL_CHARS) || `Antigravity не вернул успешный результат (код ${code})` };
+      const classified = cliFailureFromError('agy', error, stderr);
+      return classified
+        ? { ...classified, ...telemetry }
+        : { ok: false, text: stripAnsi(error ?? stderr).trim().slice(-ERROR_TAIL_CHARS) || `Antigravity не вернул успешный результат (код ${code})`, ...telemetry };
     },
   };
 

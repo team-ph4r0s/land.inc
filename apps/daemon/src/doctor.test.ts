@@ -9,7 +9,7 @@ import type { AuthCheckResult, Command, Executor, ExecutorStatus, PreparedRun } 
 import type { McpService } from './mcp.ts';
 import type { ModelCatalogService } from './model-catalog.ts';
 
-const ALL_EXECUTORS: readonly ExecutorId[] = ['claude', 'codex', 'antigravity', 'gemini', 'ollama'];
+const ALL_EXECUTORS: readonly ExecutorId[] = ['claude', 'codex', 'antigravity', 'gemini', 'ollama', 'devin'];
 const EMOJI_PATTERN = /\p{Extended_Pictographic}/u;
 
 function createTempDir(t: TestContext, prefix = 'land-doctor-'): string {
@@ -141,7 +141,7 @@ test('providerExecutors returns all five executor IDs and forwards catalogNote',
   assert.equal(ollamaFetchCalls, 1);
 });
 
-test('DoctorService.providersAsync returns all 5 providers with auth, authDetail, and capabilities', async (t) => {
+test('DoctorService.providersAsync returns all 6 providers with auth, authDetail, and capabilities', async (t) => {
   const dir = createTempDir(t, 'land-doctor-providers-');
   const fakeClaude = createFakeCli(dir, 'claude.mjs', '2.1.0');
   const claudeCaps = ['streaming', 'resume'];
@@ -174,8 +174,14 @@ test('DoctorService.providersAsync returns all 5 providers with auth, authDetail
     createMockExecutor('ollama', {
       command: () => undefined,
       statusAsync: async () => ({ available: true, models: [] }),
-      checkAuthAsync: async () => ({ state: 'authenticated', detail: 'Локальный сервер доступен' }),
+      checkAuthAsync: async () => ({ state: 'authenticated', authMode: 'local', detail: 'Локальный сервер доступен' }),
       capabilities: () => ['local-http'],
+    }),
+    createMockExecutor('devin', {
+      command: () => fakeClaude,
+      statusAsync: async () => ({ available: true, models: [] }),
+      checkAuthAsync: async () => ({ state: 'authenticated', authMode: 'subscription-cli', detail: 'Локальный профиль Devin CLI' }),
+      capabilities: () => ['stream', 'resume', 'cli'],
     }),
   ];
 

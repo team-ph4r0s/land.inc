@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { ALLOWED_CLI_FLAGS, type ModelOption, type Task } from '@land/protocol';
+import { ALLOWED_CLI_FLAGS, type ModelOption, type RateLimitWindow, type Task, type TaskUsage } from '@land/protocol';
 import { cliFailureFromError, stripAnsi } from '../ansi.ts';
 import { record } from '../json-store.ts';
 import { claudeModels } from '../model-catalog.ts';
@@ -20,7 +20,7 @@ const UNAUTH_TEXT_PATTERN =
   /\b(?:not logged in|not authenticated|unauthenticated|logged out|signed out|no active (?:session|login)|login required|please (?:run\s+)?\/?log ?in)\b/i;
 const AUTH_TEXT_PATTERN = /\b(?:logged in|authenticated|signed in)\b/i;
 const EMAIL_PATTERN = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/;
-const ENV_AUTH_RESULT: AuthCheckResult = { state: 'authenticated', detail: 'Авторизация через переменную окружения' };
+const ENV_AUTH_RESULT: AuthCheckResult = { state: 'authenticated', authMode: 'api-key', detail: 'Авторизация через переменную окружения' };
 const CLAUDE_EVENT_TYPES = new Set(['system', 'stream_event', 'assistant', 'user', 'result', 'error', 'rate_limit_event']);
 const ALLOWED_CLAUDE_FLAGS = new Set(ALLOWED_CLI_FLAGS.claude);
 
@@ -298,9 +298,9 @@ function parseAuthJson(cleanOut: string): AuthCheckResult | undefined {
     return undefined;
   }
   if (!parsed) return undefined;
-  if (parsed.loggedIn === true || parsed.authenticated === true) return { state: 'authenticated' };
-  if (parsed.loggedIn === false || parsed.authenticated === false) return { state: 'unauthenticated' };
-  if (typeof parsed.email === 'string' && EMAIL_PATTERN.test(parsed.email)) return { state: 'authenticated' };
+  if (parsed.loggedIn === true || parsed.authenticated === true) return { state: 'authenticated', authMode: 'subscription-cli' };
+  if (parsed.loggedIn === false || parsed.authenticated === false) return { state: 'unauthenticated', authMode: 'unknown' };
+  if (typeof parsed.email === 'string' && EMAIL_PATTERN.test(parsed.email)) return { state: 'authenticated', authMode: 'subscription-cli' };
   return undefined;
 }
 
@@ -314,7 +314,7 @@ function parseAuthStatus(error: Error | null, stdout: string, stderr: string): A
   if (error && UNKNOWN_COMMAND_PATTERN.test(combined)) return { state: 'unknown' };
   if (UNAUTH_TEXT_PATTERN.test(combined)) return { state: 'unauthenticated' };
   if (!error && (AUTH_TEXT_PATTERN.test(cleanOut) || EMAIL_PATTERN.test(cleanOut))) {
-    return { state: 'authenticated' };
+    return { state: 'authenticated', authMode: 'subscription-cli' };
   }
   return { state: 'unknown' };
 }
@@ -404,6 +404,61 @@ function streamJsonOutput(onAgent: (agentId: string) => void, captureLimit: numb
   let isError = false;
   let reportedAgent: string | undefined;
   let boundEmit: ((delta: string) => void) | undefined;
+  let usage: TaskUsage | undefined;
+  const rateLimitWindows: RateLimitWindow[] = [];
+
+  const nonNegNum = (v: unknown): number | undefined =>
+    typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : undefined;
+
+  const parseRateLimitEvent = (ev: Record<string, unknown>): void => {
+    const info = record(ev.rate_limit_info) ?? ev;
+    const status = typeof info.status === 'string' ? info.status.toLowerCase() : '';
+    const limitType = typeof info.rateLimitType === 'string' ? info.rateLimitType : 'default';
+    const rawUtil = nonNegNum(info.utilization);
+    const usedPercent = rawUtil !== undefined
+      ? Math.min(100, Math.round(rawUtil <= 1 ? rawUtil * 100 : rawUtil))
+      : (status === 'rejected' ? 100 : undefined);
+    const rawReset = nonNegNum(info.resetsAt ?? info.resets_at);
+    const resetsAt = rawReset !== undefined ? (rawReset < 1e12 ? rawReset * 1000 : rawReset) : undefined;
+    if (usedPercent !== undefined) {
+      const label = /five_hour|5h/i.test(limitType)
+        ? 'Окно 5 ч'
+        : /seven_day|7d|week/i.test(limitType)
+          ? 'Неделя'
+          : 'Квота Claude';
+      const win: RateLimitWindow = {
+        id: `claude-${limitType}`,
+        label,
+        usedPercent,
+        unit: 'percent',
+        ...(resetsAt !== undefined ? { resetsAt } : {}),
+        source: 'cli-live',
+      };
+      const idx = rateLimitWindows.findIndex((w) => w.id === win.id);
+      if (idx >= 0) rateLimitWindows[idx] = win;
+      else rateLimitWindows.push(win);
+    }
+    if (status === 'rejected') {
+      isError = true;
+      if (!errorText) errorText = 'Исчерпан лимит запросов Claude';
+    }
+  };
+
+  const captureResultUsage = (ev: Record<string, unknown>): void => {
+    const u = record(ev.usage);
+    const inputTokens = nonNegNum(u?.input_tokens);
+    const outputTokens = nonNegNum(u?.output_tokens);
+    const cachedTokens = nonNegNum(u?.cache_read_input_tokens);
+    const costUsd = nonNegNum(ev.total_cost_usd ?? ev.cost_usd);
+    if (inputTokens !== undefined || outputTokens !== undefined || cachedTokens !== undefined || costUsd !== undefined) {
+      usage = {
+        ...(inputTokens !== undefined ? { inputTokens } : {}),
+        ...(outputTokens !== undefined ? { outputTokens } : {}),
+        ...(cachedTokens !== undefined ? { cachedTokens } : {}),
+        ...(costUsd !== undefined ? { costUsd } : {}),
+      };
+    }
+  };
 
   const pendingLimit = Math.max(8_000_000, captureLimit * 6);
 
@@ -489,8 +544,13 @@ function streamJsonOutput(onAgent: (agentId: string) => void, captureLimit: numb
       handleAssistant(ev);
       return;
     }
+    if (ev.type === 'rate_limit_event') {
+      parseRateLimitEvent(ev);
+      return;
+    }
     if (ev.type === 'result') {
       reportAgent(ev.session_id);
+      captureResultUsage(ev);
       const parsed = extractResultText(ev);
       if (parsed.isError) isError = true;
       if (parsed.error) errorText = parsed.error.slice(-captureLimit);
@@ -540,25 +600,37 @@ function streamJsonOutput(onAgent: (agentId: string) => void, captureLimit: numb
       ? stripAnsi(resultText || lastAssistantText || streamedText).trim()
       : stripAnsi(plainText).trim();
 
+    const telemetry = {
+      ...(usage ? { usage } : {}),
+      ...(rateLimitWindows.length > 0 ? { rateLimitWindows: [...rateLimitWindows] } : {}),
+    };
+
     if (code === 0) {
       if (isError) {
         const err = stripAnsi(errorText || resultText).trim();
-        return cliFailureFromError('claude auth', err || undefined, cleanStderr || undefined) ??
-          { ok: false, text: (err || cleanStderr || 'Claude завершил задачу с ошибкой').slice(-2_000) };
+        const classified = cliFailureFromError('claude auth', err || undefined, cleanStderr || undefined);
+        return classified
+          ? { ...classified, ...telemetry }
+          : { ok: false, text: (err || cleanStderr || 'Claude завершил задачу с ошибкой').slice(-2_000), ...telemetry };
       }
       if (!finalText && cleanStderr) {
-        return cliFailureFromError('claude auth', undefined, cleanStderr) ??
-          { ok: false, text: cleanStderr.slice(-2_000) };
+        const classified = cliFailureFromError('claude auth', undefined, cleanStderr);
+        return classified
+          ? { ...classified, ...telemetry }
+          : { ok: false, text: cleanStderr.slice(-2_000), ...telemetry };
       }
-      return { ok: true, text: finalText };
+      return { ok: true, text: finalText, ...telemetry };
     }
 
     const structuredError = stripAnsi(errorText || (isError ? resultText : '')).trim() || undefined;
-    return cliFailureFromError('claude auth', structuredError, cleanStderr || undefined) ??
-      {
-        ok: false,
-        text: (structuredError || cleanStderr || (!sawJsonEvents ? finalText : '')).trim().slice(-2_000) || `Код выхода ${code}`,
-      };
+    const classified = cliFailureFromError('claude auth', structuredError, cleanStderr || undefined);
+    return classified
+      ? { ...classified, ...telemetry }
+      : {
+          ok: false,
+          text: (structuredError || cleanStderr || (!sawJsonEvents ? finalText : '')).trim().slice(-2_000) || `Код выхода ${code}`,
+          ...telemetry,
+        };
   }
 
   return parser;

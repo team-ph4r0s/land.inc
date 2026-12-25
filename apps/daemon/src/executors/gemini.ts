@@ -2,7 +2,7 @@ import { readFileSync, statSync } from 'node:fs';
 import { readFile, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { ALLOWED_CLI_FLAGS, type ModelOption, type Task } from '@land/protocol';
+import { ALLOWED_CLI_FLAGS, type ModelOption, type Task, type TaskUsage } from '@land/protocol';
 import { cliFailureFromError, stripAnsi } from '../ansi.ts';
 import { record } from '../json-store.ts';
 import { findGemini, sanitizedChildEnv } from './files.ts';
@@ -87,10 +87,10 @@ function isNonEmptyString(value: unknown): value is string {
 
 function envAuthResult(): AuthCheckResult | undefined {
   if (isNonEmptyString(process.env.GEMINI_API_KEY)) {
-    return { state: 'authenticated', detail: 'Задана переменная среды GEMINI_API_KEY' };
+    return { state: 'authenticated', authMode: 'api-key', detail: 'Задана переменная среды GEMINI_API_KEY' };
   }
   if (isNonEmptyString(process.env.GOOGLE_API_KEY)) {
-    return { state: 'authenticated', detail: 'Задана переменная среды GOOGLE_API_KEY' };
+    return { state: 'authenticated', authMode: 'api-key', detail: 'Задана переменная среды GOOGLE_API_KEY' };
   }
   return undefined;
 }
@@ -137,15 +137,15 @@ async function inspectAuthFileAsync(filePath: string, kind: AuthFileKind): Promi
 
 function resolveAuthStates(oauthState: AuthFileState, accountsState: AuthFileState): AuthCheckResult {
   if (oauthState === 'valid') {
-    return { state: 'authenticated', detail: `Найден профиль OAuth Gemini (${displayHomeFile('oauth_creds.json')})` };
+    return { state: 'authenticated', authMode: 'subscription-cli', detail: `Найден профиль OAuth Gemini (${displayHomeFile('oauth_creds.json')})` };
   }
   if (accountsState === 'valid') {
-    return { state: 'authenticated', detail: `Найден аккаунт Google Gemini (${displayHomeFile('google_accounts.json')})` };
+    return { state: 'authenticated', authMode: 'subscription-cli', detail: `Найден аккаунт Google Gemini (${displayHomeFile('google_accounts.json')})` };
   }
   if (oauthState === 'invalid' || oauthState === 'unreadable' || accountsState === 'invalid' || accountsState === 'unreadable') {
-    return { state: 'unknown', detail: 'Не удалось проверить сохранённые файлы авторизации Gemini CLI' };
+    return { state: 'unknown', authMode: 'unknown', detail: 'Не удалось проверить сохранённые файлы авторизации Gemini CLI' };
   }
-  return { state: 'unauthenticated', detail: unauthenticatedNote() };
+  return { state: 'unauthenticated', authMode: 'unknown', detail: unauthenticatedNote() };
 }
 
 function checkAuthSync(): AuthCheckResult {
@@ -348,6 +348,50 @@ function createGeminiParser(onAgent: (agentId: string) => void, captureLimit: nu
   let finalResponse: string | undefined;
   let resultStatus: string | undefined;
   let structuredError: string | undefined;
+  let usage: TaskUsage | undefined;
+
+  const nonNeg = (v: unknown): number | undefined =>
+    typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : undefined;
+
+  const captureUsage = (ev: Record<string, unknown>) => {
+    const stats = record(ev.stats) ?? record(ev.usageMetadata) ?? record(ev.usage);
+    if (!stats) return;
+    let inputTokens = nonNeg(stats.input_tokens ?? stats.promptTokenCount ?? stats.input);
+    let outputTokens = nonNeg(stats.output_tokens ?? stats.candidatesTokenCount ?? stats.output);
+    let cachedTokens = nonNeg(stats.cached ?? stats.cachedContentTokenCount ?? stats.cached_tokens);
+    const models = record(stats.models);
+    if (models && inputTokens === undefined && outputTokens === undefined) {
+      let inSum = 0;
+      let outSum = 0;
+      let cacheSum = 0;
+      let found = false;
+      for (const mRaw of Object.values(models)) {
+        const m = record(record(mRaw)?.tokens);
+        if (!m) continue;
+        const mi = nonNeg(m.prompt ?? m.input);
+        const mo = nonNeg(m.candidates ?? m.output);
+        const mc = nonNeg(m.cached);
+        if (mi !== undefined || mo !== undefined) {
+          found = true;
+          inSum += mi ?? 0;
+          outSum += mo ?? 0;
+          cacheSum += mc ?? 0;
+        }
+      }
+      if (found) {
+        inputTokens = inSum;
+        outputTokens = outSum;
+        cachedTokens = cacheSum;
+      }
+    }
+    if (inputTokens !== undefined || outputTokens !== undefined || cachedTokens !== undefined) {
+      usage = {
+        ...(inputTokens !== undefined ? { inputTokens } : {}),
+        ...(outputTokens !== undefined ? { outputTokens } : {}),
+        ...(cachedTokens !== undefined ? { cachedTokens } : {}),
+      };
+    }
+  };
 
   const emitDelta = (delta: string) => {
     if (!delta) return;
@@ -402,6 +446,7 @@ function createGeminiParser(onAgent: (agentId: string) => void, captureLimit: nu
     }
     if (type === 'result') {
       reportSession(event.session_id);
+      captureUsage(event);
       if (typeof event.status === 'string') resultStatus = event.status.toLowerCase();
       if (typeof event.response === 'string') {
         const clean = stripAnsi(event.response);
@@ -455,16 +500,18 @@ function createGeminiParser(onAgent: (agentId: string) => void, captureLimit: nu
     },
     finish(code, _stdout, stderr) {
       if (pending.length > 0) feed('\n');
+      const telemetry = usage ? { usage } : {};
       if (code === 0 && resultStatus !== 'error' && !structuredError) {
         const text = seenJsonEvent ? (finalResponse ?? assistantText) : plainText;
-        return { ok: true, text: stripAnsi(text).trim() };
+        return { ok: true, text: stripAnsi(text).trim(), ...telemetry };
       }
       const classified = cliFailureFromError('gemini', structuredError, stderr);
-      if (classified) return classified;
+      if (classified) return { ...classified, ...telemetry };
       const detail = stripAnsi(structuredError ?? stderr).trim().slice(-2_000);
       return {
         ok: false,
         text: detail || `Gemini CLI завершился с ошибкой (код ${code ?? 'неизвестен'})`,
+        ...telemetry,
       };
     },
   };

@@ -18,6 +18,7 @@ import {
 } from './executors/files.ts';
 import { GeminiExecutor } from './executors/gemini.ts';
 import { OllamaExecutor } from './executors/ollama.ts';
+import { DevinExecutor } from './executors/devin.ts';
 import type { AuthCheckResult, Command, Executor, ExecutorStatus } from './executors/types.ts';
 import { McpService } from './mcp.ts';
 import { ModelCatalogService } from './model-catalog.ts';
@@ -92,6 +93,7 @@ export function providerExecutors(
       baseUrl: () => settings().providers.ollama?.baseUrl,
       ...(options.ollamaFetch ? { fetchImpl: options.ollamaFetch } : {}),
     }),
+    new DevinExecutor({ pathOverride: () => settings().providers.devin?.pathOverride }),
   ];
 }
 
@@ -161,6 +163,7 @@ function buildProviderInfo(
     ...(version ? { version } : {}),
     ...(note ? { note } : {}),
     ...(auth ? { auth: auth.state } : {}),
+    ...(auth?.authMode ? { authMode: auth.authMode } : {}),
     ...(auth?.detail ? { authDetail: auth.detail } : {}),
     ...(capabilities ? { capabilities: [...capabilities] } : {}),
   };
