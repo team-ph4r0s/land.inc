@@ -3,36 +3,107 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="darkreader-lock" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" content="#f3f5f3" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <title>land.inc</title>
   </head>
   <body>
     <div class="app-shell">
       <header class="app-bar">
-        <div class="brand"><span class="brand-mark">✳</span><strong>land<span>.inc</span></strong><small>ОФИС АГЕНТОВ</small></div>
-        <div class="app-bar-title"><span class="bar-icon">▦</span><div><strong>Офис</strong><small>Рабочее пространство команды</small></div></div>
-        <div class="bar-caption">МЕСТО ДЛЯ ХОРОШЕЙ РАБОТЫ <span>✳</span></div>
-        <button type="button" class="version-pill" id="office-version" aria-label="Обновления офиса">Версия офиса</button>
-        <button type="button" class="theme-toggle" id="settings-toggle" aria-label="Настройки">⚙</button>
-        <button type="button" class="theme-toggle" id="theme-toggle" aria-label="Переключить тему">☾</button>
+        <div class="brand">
+          <svg
+            class="brand-mark"
+            width="20"
+            height="20"
+            viewBox="0 0 24 24"
+            fill="none"
+            aria-hidden="true"
+            focusable="false"
+          >
+            <path
+              d="M12 3.5 20.5 8.4 16.25 10.85 12 8.4 7.75 10.85 3.5 8.4 12 3.5Z"
+              fill="currentColor"
+            />
+            <path
+              d="M3.5 8.4 7.75 10.85V16.6L3.5 14.15V8.4Z"
+              fill="currentColor"
+              fill-opacity="0.65"
+            />
+            <path
+              d="M20.5 8.4 16.25 10.85V16.6L20.5 14.15V8.4Z"
+              fill="currentColor"
+              fill-opacity="0.4"
+            />
+            <path
+              d="M7.75 16.6 12 19.05 16.25 16.6"
+              stroke="currentColor"
+              stroke-width="1.5"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              stroke-opacity="0.55"
+            />
+          </svg>
+          <strong>land<span>.inc</span></strong>
+        </div>
+        <div class="bar-actions">
+          <button type="button" class="version-pill" id="office-version" aria-label="Обновления">Версия</button>
+          <button type="button" class="icon-btn" id="shortcuts-toggle" aria-label="Горячие клавиши" title="Горячие клавиши (?)">
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+              <circle cx="8" cy="8" r="6.25" />
+              <path d="M6.2 6.2a1.85 1.85 0 0 1 3.55.65c0 1.2-1.75 1.55-1.75 2.7" />
+              <circle cx="8" cy="11.6" r="0.6" fill="currentColor" stroke="none" />
+            </svg>
+          </button>
+          <button type="button" class="icon-btn" id="settings-toggle" aria-label="Настройки" title="Настройки (,)">
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+              <path d="M2.25 4.25h7.25M12.5 4.25h1.25" />
+              <circle cx="11" cy="4.25" r="1.5" />
+              <path d="M2.25 8h1.25M6.5 8h7.25" />
+              <circle cx="5" cy="8" r="1.5" />
+              <path d="M2.25 11.75h6.25M11.5 11.75h2.25" />
+              <circle cx="10" cy="11.75" r="1.5" />
+            </svg>
+          </button>
+          <button type="button" class="icon-btn" id="theme-toggle" aria-label="Переключить тему" title="Переключить тему">
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+              <path d="M13.2 9.85A5.55 5.55 0 0 1 6.15 2.8a5.65 5.65 0 1 0 7.05 7.05Z" />
+            </svg>
+          </button>
+        </div>
       </header>
+      <div id="connection-banner" class="connection-banner" hidden aria-live="polite"></div>
       <div class="workspace">
         <main class="office-area">
-          <div class="office-heading"><div><span class="eyebrow">LAND.INC / ГОРОДСКОЙ КАМПУС</span><h2>Место для идей</h2><p>Студия, зелёный двор и жизнь между задачами</p></div><div class="view-hint">Перемещение — перетаскиванием · масштаб — колесом</div></div>
-          <div class="scene-frame"><div id="stage"></div><div class="scene-caption"><span class="live-dot"></span> ЖИЗНЬ ОФИСА <span class="caption-separator">/</span> В РЕАЛЬНОМ ВРЕМЕНИ</div>
-            <div class="scene-views" role="group" aria-label="Вид пространства">
+          <div class="scene-frame">
+            <div id="stage"></div>
+            <div id="webgl-fallback" class="webgl-fallback" hidden></div>
+            <div class="scene-views" role="group" aria-label="Ракурс студии">
               <button type="button" data-view="office" aria-pressed="true">Офис</button>
               <button type="button" data-view="campus" aria-pressed="false">Квартал</button>
               <button type="button" data-view="garden" aria-pressed="false">Сад</button>
             </div>
-            <div class="scene-legend"><span><i class="legend-studio"></i>Студия · 18 мест</span><span><i class="legend-courtyard"></i>Кафе и площадь</span><span><i class="legend-garden"></i>Зелёный сад</span></div>
-            <div class="scene-controls" role="group" aria-label="Масштаб офиса">
-              <button type="button" data-zoom="in" aria-label="Приблизить" title="Приблизить">+</button>
-              <button type="button" data-zoom="out" aria-label="Отдалить" title="Отдалить">−</button>
-              <button type="button" data-zoom="fit" aria-label="Показать весь офис" title="Показать весь офис">⤢</button>
-            </div></div>
-          <div class="office-footer"><span>✳</span><div><strong>Работа в своём ритме</strong><small>Агенты работают в студии и выходят во двор на перерыв</small></div><span class="footer-end">СТУДИЯ &nbsp; / &nbsp; ДВОР &nbsp; / &nbsp; САД</span></div>
+            <div class="scene-controls" role="group" aria-label="Масштаб">
+              <button type="button" data-zoom="in" aria-label="Приблизить" title="Приблизить">
+                <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true" focusable="false">
+                  <path d="M8 3.25v9.5M3.25 8h9.5" />
+                </svg>
+              </button>
+              <button type="button" data-zoom="out" aria-label="Отдалить" title="Отдалить">
+                <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true" focusable="false">
+                  <path d="M3.25 8h9.5" />
+                </svg>
+              </button>
+              <button type="button" data-zoom="fit" aria-label="Показать весь офис" title="Показать весь офис">
+                <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+                  <path d="M2.75 6V2.75H6M10 2.75h3.25V6M13.25 10v3.25H10M6 13.25H2.75V10" />
+                </svg>
+              </button>
+            </div>
+          </div>
         </main>
-        <aside id="sidebar"></aside>
+        <aside id="sidebar" aria-label="Панель управления"></aside>
       </div>
     </div>
     <script type="module" src="/src/main.ts"></script>

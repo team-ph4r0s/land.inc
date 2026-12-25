@@ -2,6 +2,17 @@
   "name": "@land/office",
   "private": true,
   "type": "module",
+  "license": "GPL-3.0-or-later",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/team-ph4r0s/land.inc.git",
+    "directory": "apps/office"
+  },
+  "homepage": "https://github.com/team-ph4r0s/land.inc#readme",
+  "funding": {
+    "type": "lava.top",
+    "url": "https://app.lava.top/pharosteam"
+  },
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build --configLoader runner",

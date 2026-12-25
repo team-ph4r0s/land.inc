@@ -1,52 +1,121 @@
 import {
-  describeModel,
+  EXECUTOR_IDS,
+  isCustomModelId,
   type ClientMessage,
   type Executor,
   type ModelCatalog,
 } from '@land/protocol';
+import { icon } from './icons';
 import { store } from './store';
+import { base, esc, providerLabel } from './utils';
 
-export const esc = (s: string): string =>
-  s.replace(/[&<>"]/g, (c) => `&${{ '&': 'amp', '<': 'lt', '>': 'gt', '"': 'quot' }[c]};`);
+export { base, esc };
 
-export const base = (p: string): string =>
-  p.split(/[\\/]/).filter(Boolean).pop() ?? p;
+/** Capability badges in model lists: <option> holds plain text only. */
+const BADGE_LABEL: Record<string, string> = {
+  reasoning: 'рассуждения',
+  fast: 'быстрая',
+  alias: 'алиас',
+  vision: 'зрение',
+  custom: 'своя',
+  cache: 'из кеша CLI',
+  config: 'из конфига',
+};
 
-/** Capability badges in model lists: <option> holds text only, so they read as words. */
-const BADGE_LABEL: Record<string, string> = { reasoning: 'рассуждения', fast: 'быстрая', alias: 'алиас', vision: 'зрение', custom: 'своя', cache: 'из кеша CLI', config: 'из конфига' };
+const EXECUTOR_SET: ReadonlySet<string> = new Set(EXECUTOR_IDS);
+const CUSTOM_MODEL_VAL = '__custom__';
+const TOAST_MAX_VISIBLE = 5;
+const TOAST_FADE_MS = 220;
+const RESCAN_SPIN_MS = 1200;
 
-/** One line for a model in a <select>: its name, then its capabilities in words. */
+/** One line for a model in a <select>: its name followed by capability labels. */
 export function modelOptionLabel(m: { label: string; badges?: string[] }): string {
-  return m.badges?.length ? `${m.label} — ${m.badges.map((b) => BADGE_LABEL[b] ?? b).join(' · ')}` : m.label;
+  if (!m.badges?.length) return m.label;
+  return `${m.label} (${m.badges.map((b) => BADGE_LABEL[b] ?? b).join(', ')})`;
 }
 
-/** Standard badge HTML component */
+/** Standard badge HTML snippet. */
 export function badge(text: string, kind = 'default', title?: string): string {
   const titleAttr = title ? ` title="${esc(title)}"` : '';
   return `<span class="badge ${esc(kind)}"${titleAttr}>${esc(text)}</span>`;
 }
 
-/** Show a modal dialog */
-export function showModal(options: {
+export interface ModalAction {
+  label: string;
+  kind?: 'primary' | 'danger' | 'default';
+  onClick: (modal: { close: () => void }) => void;
+}
+
+export interface ShowModalOptions {
   title: string;
   content: HTMLElement | string;
-  actions?: {
-    label: string;
-    kind?: 'primary' | 'danger' | 'default';
-    onClick: (modal: { close: () => void }) => void;
-  }[];
+  actions?: ModalAction[];
   onClose?: () => void;
+  onCancel?: () => void;
+  dismissible?: boolean;
   className?: string;
-}): { close: () => void; modal: HTMLElement } {
-  const backdrop = document.createElement('div');
-  backdrop.className = 'modal-backdrop';
+}
 
-  const modal = document.createElement('div');
-  modal.className = `modal-card ${options.className ?? ''}`.trim();
+let modalSeq = 0;
+let activeDialog: { close: (reason?: 'programmatic' | 'cancel') => void } | null = null;
+
+function focusInitialElement(dialog: HTMLDialogElement, body: HTMLElement, footer: HTMLElement): void {
+  const field = body.querySelector<HTMLElement>(
+    'input:not([type="hidden"]):not([disabled]), select:not([disabled]), textarea:not([disabled])',
+  );
+  if (field) {
+    field.focus({ preventScroll: true });
+    return;
+  }
+  const primary = footer.querySelector<HTMLButtonElement>('.btn.primary:not([disabled])');
+  if (primary) {
+    primary.focus({ preventScroll: true });
+    return;
+  }
+  const closeBtn = dialog.querySelector<HTMLButtonElement>('.modal-close');
+  closeBtn?.focus({ preventScroll: true });
+}
+
+function buildModalActions(
+  actions: ModalAction[] | undefined,
+  footer: HTMLElement,
+  controller: { close: () => void },
+): void {
+  if (!actions || actions.length === 0) {
+    footer.classList.add('hidden');
+    return;
+  }
+  for (const action of actions) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = `btn ${action.kind ?? 'default'}`;
+    btn.textContent = action.label;
+    btn.addEventListener('click', () => action.onClick(controller));
+    footer.appendChild(btn);
+  }
+}
+
+/** Show a native <dialog> modal with focus trap, Escape/backdrop handling, and focus restoration. */
+export function showModal(options: ShowModalOptions): { close: () => void; modal: HTMLElement } {
+  // Prevent duplicate stacked modals cleanly.
+  activeDialog?.close('programmatic');
+
+  const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  const dismissible = options.dismissible ?? true;
+  const titleId = `studio-dialog-title-${++modalSeq}`;
+
+  const dialog = document.createElement('dialog');
+  dialog.className = `studio-dialog ${options.className ?? ''}`.trim();
+  dialog.setAttribute('aria-labelledby', titleId);
+
+  const card = document.createElement('div');
+  card.className = 'modal-card';
 
   const head = document.createElement('div');
   head.className = 'modal-head';
-  head.innerHTML = `<h3>${esc(options.title)}</h3><button type="button" class="modal-close" aria-label="Закрыть">✕</button>`;
+  head.innerHTML =
+    `<h3 id="${titleId}">${esc(options.title)}</h3>` +
+    `<button type="button" class="modal-close" aria-label="Закрыть">${icon('close', 16)}</button>`;
 
   const body = document.createElement('div');
   body.className = 'modal-body';
@@ -59,122 +128,251 @@ export function showModal(options: {
   const footer = document.createElement('div');
   footer.className = 'modal-footer';
 
-  const controller = {
-    close: () => {
-      document.removeEventListener('keydown', onKey);
-      backdrop.classList.add('closing');
-      setTimeout(() => {
-        backdrop.remove();
-        options.onClose?.();
-      }, 180);
-    },
-    modal,
-  };
+  let closed = false;
+  let wasCancelled = false;
+  let pointerDownOnBackdrop = false;
 
-  head.querySelector('.modal-close')!.addEventListener('click', controller.close);
-  backdrop.addEventListener('click', (e) => {
-    if (e.target === backdrop) controller.close();
-  });
-
-  const onKey = (e: KeyboardEvent) => {
-    if (e.key === 'Escape') controller.close();
-  };
-  document.addEventListener('keydown', onKey);
-
-  if (options.actions && options.actions.length > 0) {
-    for (const action of options.actions) {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = `btn ${action.kind ?? 'default'}`;
-      btn.textContent = action.label;
-      btn.addEventListener('click', () => action.onClick(controller));
-      footer.appendChild(btn);
+  const close = (reason: 'programmatic' | 'cancel' = 'programmatic'): void => {
+    if (closed) return;
+    closed = true;
+    wasCancelled = reason === 'cancel';
+    if (dialog.open) {
+      dialog.close(reason);
+    } else {
+      finalize();
     }
-  } else {
-    footer.classList.add('hidden');
-  }
+  };
 
-  modal.appendChild(head);
-  modal.appendChild(body);
-  modal.appendChild(footer);
-  backdrop.appendChild(modal);
-  document.body.appendChild(backdrop);
+  const finalize = (): void => {
+    if (activeDialog?.close === close) {
+      activeDialog = null;
+    }
+    dialog.remove();
+    if (opener && opener.isConnected) {
+      opener.focus({ preventScroll: true });
+    }
+    if (wasCancelled) {
+      options.onCancel?.();
+    }
+    options.onClose?.();
+  };
 
-  // Focus trap / focus first button
-  requestAnimationFrame(() => {
-    modal.querySelector<HTMLElement>('input, button, select, textarea')?.focus();
+  const controller = {
+    close: () => close('programmatic'),
+    modal: dialog,
+  };
+
+  dialog.addEventListener('close', finalize, { once: true });
+
+  dialog.addEventListener('cancel', (event) => {
+    event.preventDefault();
+    if (dismissible) close('cancel');
   });
+
+  dialog.addEventListener('pointerdown', (event) => {
+    pointerDownOnBackdrop = event.target === dialog;
+  });
+
+  dialog.addEventListener('click', (event) => {
+    if (dismissible && pointerDownOnBackdrop && event.target === dialog) {
+      close('cancel');
+    }
+    pointerDownOnBackdrop = false;
+  });
+
+  head.querySelector<HTMLButtonElement>('.modal-close')!.addEventListener('click', () => {
+    close('cancel');
+  });
+
+  buildModalActions(options.actions, footer, controller);
+
+  card.append(head, body, footer);
+  dialog.appendChild(card);
+  document.body.appendChild(dialog);
+
+  activeDialog = { close };
+  dialog.showModal();
+  focusInitialElement(dialog, body, footer);
 
   return controller;
 }
 
-/** Show a toast notification */
-let toastContainer: HTMLElement | null = null;
-export function showToast(message: string, kind: 'info' | 'ok' | 'warn' | 'bad' = 'info', durationMs = 3500): void {
-  if (!toastContainer) {
-    toastContainer = document.createElement('div');
-    toastContainer.className = 'toast-container';
-    document.body.appendChild(toastContainer);
+export type ToastKind = 'info' | 'ok' | 'warn' | 'bad';
+
+const TOAST_ICON_NAME: Record<ToastKind, 'info' | 'check' | 'warn' | 'error'> = {
+  info: 'info',
+  ok: 'check',
+  warn: 'warn',
+  bad: 'error',
+};
+
+let toastStack: HTMLElement | null = null;
+const toastCleanupMap = new WeakMap<HTMLElement, () => void>();
+
+function ensureToastStack(): HTMLElement {
+  if (toastStack && toastStack.isConnected) return toastStack;
+  toastStack = document.createElement('div');
+  toastStack.className = 'toast-stack toast-container';
+  toastStack.setAttribute('aria-live', 'polite');
+  toastStack.setAttribute('aria-relevant', 'additions text');
+  document.body.appendChild(toastStack);
+  return toastStack;
+}
+
+/** Show an accessible toast notification with icon, dismiss button, and safe timer cleanup. */
+export function showToast(message: string, kind: ToastKind = 'info', durationMs = 3500): void {
+  const stack = ensureToastStack();
+
+  while (stack.children.length >= TOAST_MAX_VISIBLE) {
+    const oldest = stack.firstElementChild as HTMLElement | null;
+    if (!oldest) break;
+    const cleanup = toastCleanupMap.get(oldest);
+    if (cleanup) cleanup();
+    else oldest.remove();
   }
 
   const item = document.createElement('div');
   item.className = `toast-item ${kind}`;
-  item.textContent = message;
-  toastContainer.appendChild(item);
+  item.setAttribute('role', kind === 'bad' ? 'alert' : 'status');
+  item.setAttribute('aria-atomic', 'true');
+  if (kind === 'bad') {
+    item.setAttribute('aria-live', 'assertive');
+  }
 
-  setTimeout(() => {
+  const iconEl = document.createElement('span');
+  iconEl.className = 'toast-icon';
+  iconEl.setAttribute('aria-hidden', 'true');
+  iconEl.innerHTML = icon(TOAST_ICON_NAME[kind], 16);
+
+  const textEl = document.createElement('span');
+  textEl.className = 'toast-message';
+  textEl.textContent = message;
+
+  const closeBtn = document.createElement('button');
+  closeBtn.type = 'button';
+  closeBtn.className = 'toast-close';
+  closeBtn.setAttribute('aria-label', 'Закрыть уведомление');
+  closeBtn.innerHTML = icon('close', 14);
+
+  let dismissed = false;
+  let hideTimer: number | null = null;
+  let removeTimer: number | null = null;
+
+  const clearTimers = (): void => {
+    if (hideTimer !== null) {
+      window.clearTimeout(hideTimer);
+      hideTimer = null;
+    }
+    if (removeTimer !== null) {
+      window.clearTimeout(removeTimer);
+      removeTimer = null;
+    }
+  };
+
+  const removeNow = (): void => {
+    if (dismissed) return;
+    dismissed = true;
+    clearTimers();
+    toastCleanupMap.delete(item);
+    item.remove();
+  };
+
+  const dismiss = (): void => {
+    if (dismissed) return;
+    clearTimers();
     item.classList.add('fading');
-    setTimeout(() => item.remove(), 250);
-  }, durationMs);
-}
+    removeTimer = window.setTimeout(removeNow, TOAST_FADE_MS);
+  };
 
-/** Subtle Web Audio completion chime */
-export function playCompletionChime(): void {
-  try {
-    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-    if (!AudioCtx) return;
-    const ctx = new AudioCtx();
-    const now = ctx.currentTime;
+  toastCleanupMap.set(item, removeNow);
+  closeBtn.addEventListener('click', dismiss);
 
-    const osc1 = ctx.createOscillator();
-    const gain1 = ctx.createGain();
-    osc1.type = 'sine';
-    osc1.frequency.setValueAtTime(587.33, now); // D5
-    gain1.gain.setValueAtTime(0.08, now);
-    gain1.gain.exponentialRampToValueAtTime(0.001, now + 0.35);
-    osc1.connect(gain1);
-    gain1.connect(ctx.destination);
-    osc1.start(now);
-    osc1.stop(now + 0.35);
+  item.append(iconEl, textEl, closeBtn);
+  stack.appendChild(item);
 
-    const osc2 = ctx.createOscillator();
-    const gain2 = ctx.createGain();
-    osc2.type = 'sine';
-    osc2.frequency.setValueAtTime(880, now + 0.12); // A5
-    gain2.gain.setValueAtTime(0.08, now + 0.12);
-    gain2.gain.exponentialRampToValueAtTime(0.001, now + 0.55);
-    osc2.connect(gain2);
-    gain2.connect(ctx.destination);
-    osc2.start(now + 0.12);
-    osc2.stop(now + 0.55);
-  } catch {
-    // audio failure silent
+  if (durationMs > 0) {
+    hideTimer = window.setTimeout(dismiss, durationMs);
   }
 }
 
-/** Send desktop browser notification if allowed */
+let sharedAudioCtx: AudioContext | null = null;
+
+function getAudioContext(): AudioContext | null {
+  if (sharedAudioCtx && sharedAudioCtx.state !== 'closed') {
+    return sharedAudioCtx;
+  }
+  const AudioCtx =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+  if (!AudioCtx) return null;
+  sharedAudioCtx = new AudioCtx();
+  return sharedAudioCtx;
+}
+
+function scheduleChime(ctx: AudioContext): void {
+  const now = ctx.currentTime;
+  const notes = [
+    { freq: 587.33, start: 0, dur: 0.35 },
+    { freq: 880, start: 0.12, dur: 0.43 },
+  ];
+
+  for (const note of notes) {
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(note.freq, now + note.start);
+    gain.gain.setValueAtTime(0.08, now + note.start);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + note.start + note.dur);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.onended = () => {
+      osc.disconnect();
+      gain.disconnect();
+    };
+    osc.start(now + note.start);
+    osc.stop(now + note.start + note.dur);
+  }
+}
+
+/** Subtle Web Audio completion chime backed by a singleton AudioContext. */
+export function playCompletionChime(): void {
+  try {
+    const ctx = getAudioContext();
+    if (!ctx) return;
+    if (ctx.state === 'suspended') {
+      void ctx.resume().then(
+        () => scheduleChime(ctx),
+        () => undefined,
+      );
+      return;
+    }
+    scheduleChime(ctx);
+  } catch {
+    // Ignore audio failures caused by autoplay policies or missing devices.
+  }
+}
+
+/** Request browser notification permission strictly from an explicit user gesture. */
+export async function requestDesktopNotificationPermission(): Promise<NotificationPermission | 'unsupported'> {
+  if (typeof Notification === 'undefined') return 'unsupported';
+  if (Notification.permission === 'granted' || Notification.permission === 'denied') {
+    return Notification.permission;
+  }
+  try {
+    return await Notification.requestPermission();
+  } catch {
+    return Notification.permission;
+  }
+}
+
+/** Send a desktop browser notification only when permission was already granted. */
 export function notifyDesktop(title: string, body: string): void {
   try {
-    if (!('Notification' in window)) return;
-    if (Notification.permission === 'granted') {
-      new Notification(title, { body, icon: '/favicon.ico' });
-    } else if (Notification.permission !== 'denied') {
-      void Notification.requestPermission().then((perm) => {
-        if (perm === 'granted') new Notification(title, { body, icon: '/favicon.ico' });
-      });
-    }
+    if (typeof Notification === 'undefined') return;
+    if (Notification.permission !== 'granted') return;
+    new Notification(title, { body, icon: '/favicon.ico' });
   } catch {
-    // notification failure silent
+    // Ignore notification errors in restricted browser contexts.
   }
 }
 
@@ -185,7 +383,7 @@ export interface ModelSelectOptions {
   initialExecutor?: Executor;
   initialModel?: string;
   initialEffort?: string;
-  showUnified?: boolean; // All providers with optgroups
+  showUnified?: boolean;
   showEffort?: boolean;
   onChange?: (val: { executor: Executor; model: string; effort?: string }) => void;
   onExecutorChange?: (executor: Executor) => void;
@@ -199,35 +397,54 @@ export interface ModelSelectController {
   destroy(): void;
 }
 
-const EXECUTOR_LABELS: Record<Executor, string> = {
-  claude: 'Claude Code',
-  codex: 'Codex',
-  antigravity: 'Antigravity',
-};
+let modelSelectSeq = 0;
 
-const CUSTOM_MODEL_VAL = '__custom__';
+function customPlaceholder(executor: Executor): string {
+  if (executor === 'ollama') return 'Например: qwen2.5-coder:32b';
+  if (executor === 'gemini') return 'Например: gemini-2.5-pro';
+  if (executor === 'claude') return 'Например: claude-sonnet-4-6';
+  return 'Идентификатор модели';
+}
+
+function isExecutorId(value: string | undefined): value is Executor {
+  return value !== undefined && EXECUTOR_SET.has(value);
+}
 
 /**
- * Task 1: Catalog helper modelSelect().
- * Creates a <select> with <optgroup>s, badges, custom ID option, rescan button ↻,
- * and adaptive reasoning effort selector.
+ * Catalog-backed model selector covering all 5 executors with optgroups,
+ * capability labels, validated custom model IDs, and effort selector.
  */
 export function modelSelect(opts: ModelSelectOptions): ModelSelectController {
   const { container, send, onChange, onExecutorChange } = opts;
+  const uid = ++modelSelectSeq;
+  const customHintId = `model-custom-hint-${uid}`;
+
   let currentExecutor: Executor = opts.initialExecutor ?? opts.filterExecutor ?? 'codex';
   let currentModel: string = opts.initialModel ?? '';
   let currentEffort: string = opts.initialEffort ?? '';
   let filterExecutor: Executor | undefined = opts.filterExecutor;
   const showUnified = opts.showUnified ?? true;
   const showEffort = opts.showEffort ?? true;
+  let rescanTimer: number | null = null;
 
   container.innerHTML = `
     <div class="model-select-wrapper">
       <div class="model-select-controls">
         <select class="model-select" aria-label="Модель"></select>
-        <button type="button" class="btn-rescan" title="Обновить каталог моделей (models.rescan)">↻</button>
+        <button type="button" class="btn-rescan" title="Обновить каталог моделей" aria-label="Обновить каталог моделей">${icon('refresh', 14)}</button>
       </div>
-      <input type="text" class="model-custom-input" placeholder="Кастомный ID модели (например: claude-3-7-sonnet-20250219)..." hidden />
+      <input
+        type="text"
+        class="model-custom-input"
+        aria-label="Свой идентификатор модели"
+        aria-describedby="${customHintId}"
+        placeholder="${esc(customPlaceholder(currentExecutor))}"
+        maxlength="120"
+        spellcheck="false"
+        autocomplete="off"
+        hidden
+      />
+      <p class="model-custom-hint" id="${customHintId}" hidden>Допустимы латиница, цифры и символы . _ - : / @ [ ]</p>
       <div class="effort-select-row" ${showEffort ? '' : 'hidden'}>
         <label class="effort-label">Уровень рассуждений
           <select class="effort-select" aria-label="Уровень рассуждений"></select>
@@ -239,49 +456,27 @@ export function modelSelect(opts: ModelSelectOptions): ModelSelectController {
   const modelSelectEl = container.querySelector<HTMLSelectElement>('.model-select')!;
   const rescanBtn = container.querySelector<HTMLButtonElement>('.btn-rescan')!;
   const customInputEl = container.querySelector<HTMLInputElement>('.model-custom-input')!;
+  const customHintEl = container.querySelector<HTMLElement>('.model-custom-hint')!;
   const effortSelectEl = container.querySelector<HTMLSelectElement>('.effort-select')!;
   const effortRowEl = container.querySelector<HTMLElement>('.effort-select-row')!;
 
-  function populateModels(): void {
-    const catalog: ModelCatalog = store.catalog;
-    const prevVal = modelSelectEl.value;
-
-    let html = '';
-    const executorsToRender: Executor[] = filterExecutor ? [filterExecutor] : ['claude', 'codex', 'antigravity'];
-
-    let foundCurrent = false;
-
-    for (const ex of executorsToRender) {
-      const models = catalog.models.filter((m) => m.executor === ex);
-      if (models.length === 0) continue;
-
-      html += `<optgroup label="${esc(EXECUTOR_LABELS[ex])}">`;
-      for (const m of models) {
-        const isSel = (m.id === currentModel && (filterExecutor ? true : m.executor === currentExecutor));
-        if (isSel) foundCurrent = true;
-        html += `<option value="${esc(m.id)}" data-executor="${esc(m.executor)}" ${isSel ? 'selected' : ''}>${esc(modelOptionLabel(m))}</option>`;
-      }
-      html += `</optgroup>`;
+  function updateCustomValidity(): void {
+    const isCustom = modelSelectEl.value === CUSTOM_MODEL_VAL;
+    if (!isCustom) {
+      customInputEl.removeAttribute('aria-invalid');
+      customInputEl.classList.remove('is-invalid');
+      customHintEl.hidden = true;
+      return;
     }
-
-    const isCustom = !foundCurrent && currentModel.length > 0 && currentModel !== CUSTOM_MODEL_VAL;
-    html += `<option value="${CUSTOM_MODEL_VAL}" ${isCustom ? 'selected' : ''}>Указать кастомный ID модели…</option>`;
-
-    modelSelectEl.innerHTML = html;
-
-    if (isCustom) {
-      customInputEl.hidden = false;
-      customInputEl.value = currentModel;
+    const raw = customInputEl.value.trim();
+    const invalid = raw.length > 0 && !isCustomModelId(raw);
+    customInputEl.classList.toggle('is-invalid', invalid);
+    if (invalid) {
+      customInputEl.setAttribute('aria-invalid', 'true');
     } else {
-      customInputEl.hidden = modelSelectEl.value !== CUSTOM_MODEL_VAL;
+      customInputEl.removeAttribute('aria-invalid');
     }
-
-    // Keep value if possible
-    if (prevVal && [...modelSelectEl.options].some((o) => o.value === prevVal)) {
-      modelSelectEl.value = prevVal;
-    }
-
-    updateEfforts();
+    customHintEl.hidden = !invalid;
   }
 
   function updateEfforts(): void {
@@ -292,7 +487,7 @@ export function modelSelect(opts: ModelSelectOptions): ModelSelectController {
     effortRowEl.hidden = false;
 
     const selectedOpt = modelSelectEl.selectedOptions[0];
-    const ex = (selectedOpt?.dataset.executor as Executor | undefined) ?? currentExecutor;
+    const ex = isExecutorId(selectedOpt?.dataset.executor) ? selectedOpt.dataset.executor : currentExecutor;
     const modelId = modelSelectEl.value === CUSTOM_MODEL_VAL ? customInputEl.value.trim() : modelSelectEl.value;
 
     const modelObj = store.catalog.models.find((m) => m.id === modelId && m.executor === ex);
@@ -314,16 +509,61 @@ export function modelSelect(opts: ModelSelectOptions): ModelSelectController {
     }
   }
 
+  function populateModels(): void {
+    const catalog: ModelCatalog = store.catalog;
+    const executorsToRender: readonly Executor[] = filterExecutor
+      ? [filterExecutor]
+      : showUnified
+        ? EXECUTOR_IDS
+        : [currentExecutor];
+
+    let html = '';
+    let optionCount = 0;
+    let foundCurrent = false;
+
+    for (const ex of executorsToRender) {
+      const models = catalog.models.filter((m) => m.executor === ex);
+      if (models.length === 0) continue;
+
+      html += `<optgroup label="${esc(providerLabel(ex))}">`;
+      for (const m of models) {
+        const isSel = m.id === currentModel && (filterExecutor ? true : m.executor === currentExecutor);
+        if (isSel) foundCurrent = true;
+        optionCount += 1;
+        html += `<option value="${esc(m.id)}" data-executor="${esc(m.executor)}" ${isSel ? 'selected' : ''}>${esc(modelOptionLabel(m))}</option>`;
+      }
+      html += '</optgroup>';
+    }
+
+    const isCustom = !foundCurrent && currentModel.length > 0 && currentModel !== CUSTOM_MODEL_VAL;
+    if (optionCount === 0 && !isCustom) {
+      html += '<option value="" disabled selected>Модели не найдены</option>';
+    }
+    html += `<option value="${CUSTOM_MODEL_VAL}" ${isCustom ? 'selected' : ''}>Указать свою модель</option>`;
+
+    modelSelectEl.innerHTML = html;
+    customInputEl.placeholder = customPlaceholder(currentExecutor);
+
+    if (isCustom) {
+      customInputEl.hidden = false;
+      customInputEl.value = currentModel;
+    } else {
+      customInputEl.hidden = modelSelectEl.value !== CUSTOM_MODEL_VAL;
+    }
+
+    updateCustomValidity();
+    updateEfforts();
+  }
+
   function emitChange(): void {
     const selectedOpt = modelSelectEl.selectedOptions[0];
     const isCustom = modelSelectEl.value === CUSTOM_MODEL_VAL;
+    const optExecutor = selectedOpt?.dataset.executor;
 
-    if (selectedOpt?.dataset.executor && !filterExecutor && showUnified) {
-      const nextEx = selectedOpt.dataset.executor as Executor;
-      if (nextEx !== currentExecutor) {
-        currentExecutor = nextEx;
-        onExecutorChange?.(nextEx);
-      }
+    if (isExecutorId(optExecutor) && !filterExecutor && showUnified && optExecutor !== currentExecutor) {
+      currentExecutor = optExecutor;
+      customInputEl.placeholder = customPlaceholder(currentExecutor);
+      onExecutorChange?.(optExecutor);
     }
 
     const modelVal = isCustom ? customInputEl.value.trim() : modelSelectEl.value;
@@ -343,11 +583,13 @@ export function modelSelect(opts: ModelSelectOptions): ModelSelectController {
     if (isCustom) {
       customInputEl.focus();
     }
+    updateCustomValidity();
     updateEfforts();
     emitChange();
   });
 
   customInputEl.addEventListener('input', () => {
+    updateCustomValidity();
     updateEfforts();
     emitChange();
   });
@@ -360,8 +602,14 @@ export function modelSelect(opts: ModelSelectOptions): ModelSelectController {
   rescanBtn.addEventListener('click', () => {
     rescanBtn.classList.add('spinning');
     send({ type: 'models.rescan' });
-    showToast('Запрошено сканирование моделей…', 'info');
-    setTimeout(() => rescanBtn.classList.remove('spinning'), 1200);
+    showToast('Запрошено обновление каталога моделей', 'info');
+    if (rescanTimer !== null) {
+      window.clearTimeout(rescanTimer);
+    }
+    rescanTimer = window.setTimeout(() => {
+      rescanTimer = null;
+      rescanBtn.classList.remove('spinning');
+    }, RESCAN_SPIN_MS);
   });
 
   const unsub = store.on('catalog', () => {
@@ -396,6 +644,10 @@ export function modelSelect(opts: ModelSelectOptions): ModelSelectController {
     },
     destroy: () => {
       unsub();
+      if (rescanTimer !== null) {
+        window.clearTimeout(rescanTimer);
+        rescanTimer = null;
+      }
     },
   };
 }
