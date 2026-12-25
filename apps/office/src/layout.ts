@@ -48,7 +48,7 @@ export const SOFA: Tile[] = range(3, 5).map((x) => ({ x, y: 16 }));
 export const PLANTS: Tile[] = [
   { x: 0, y: 0 },
   { x: 16, y: 0 },
-  { x: 0, y: 9 },
+  { x: 0, y: 2 },
   { x: 17, y: 13 },
   { x: 23, y: 7 },
   { x: 23, y: 13 },

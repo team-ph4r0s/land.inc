@@ -1,17 +1,116 @@
-import { Container, Graphics, Text } from 'pixi.js';
-import { describeModel, type Activity, type AgentState } from '@land/protocol';
-import { drawCharacter, KIND_SCALE, type Look } from './character';
+import { Container, Graphics, Rectangle, Text } from 'pixi.js';
+import { describeModel, type Activity, type Appearance, type AgentState, type Mood } from '@land/protocol';
+import { drawCharacter, KIND_SCALE, parseHexColor, type Look } from './character';
 import { depth, iso } from './iso';
 import { findPath, type Tile } from './layout';
 
 const SPEED = 2.6; // tiles per second
 const SKIN = [0xf1c27d, 0xe0ac69, 0xc68642, 0x8d5524, 0xffdbac];
 const HAIR = [0x2b1d14, 0x5a3825, 0xb5651d, 0x1c1c1c, 0xd4a017, 0x8e44ad, 0x7f8c8d];
-export const SOURCE_COLOR: Record<AgentState['source'], number> = { claude: 0xd97757, codex: 0x10a37f, antigravity: 0x4285f4, demo: 0x7c6ff0 };
 
-export const ICON: Record<Activity, string> = {
-  think: '💭', write: '⌨️', read: '📖', bash: '🖥️', web: '🌐', plan: '📋', talk: '💬', wait: '✋', idle: '☕',
+export const SOURCE_COLOR: Record<AgentState['source'], number> = {
+  claude: 0xd97757,
+  codex: 0x10a37f,
+  antigravity: 0x4285f4,
+  gemini: 0x3b7dd8,
+  ollama: 0x3d8b6c,
+  demo: 0x7c6ff0,
 };
+
+/** Type-compatible ASCII fallback map; canvas badges are drawn as crisp vector shapes. */
+export const ICON: Record<Activity, string> = {
+  think: '...',
+  write: '/>',
+  read: '[]',
+  bash: '>_',
+  web: 'o',
+  plan: '==',
+  talk: '""',
+  wait: '!',
+  idle: '-',
+};
+
+const VALID_ACCESSORIES = new Set<Appearance['accessory']>([
+  'none',
+  'glasses',
+  'headphones',
+  'scarf',
+  'cap',
+  'badge',
+]);
+
+interface AgentTheme {
+  plateBg: number;
+  plateBorder: number;
+  plateBorderFocus: number;
+  plateInk: number;
+  plateMuted: number;
+  bubbleBg: number;
+  bubbleBorder: number;
+  bubbleInk: number;
+  progressTrack: number;
+  progressFill: number;
+  ring: number;
+  ringHalo: number;
+  badgeWarn: number;
+  badgeAccent: number;
+  badgeInfo: number;
+}
+
+const LIGHT_THEME: AgentTheme = {
+  plateBg: 0xffffff,
+  plateBorder: 0xcfd7d2,
+  plateBorderFocus: 0x1d6346,
+  plateInk: 0x141917,
+  plateMuted: 0x4d5a54,
+  bubbleBg: 0xffffff,
+  bubbleBorder: 0xcfd7d2,
+  bubbleInk: 0x141917,
+  progressTrack: 0xdde4df,
+  progressFill: 0x1d6346,
+  ring: 0x1d6346,
+  ringHalo: 0xffffff,
+  badgeWarn: 0xb45309,
+  badgeAccent: 0x1d6346,
+  badgeInfo: 0x1d5478,
+};
+
+const DARK_THEME: AgentTheme = {
+  plateBg: 0x1f2522,
+  plateBorder: 0x39443e,
+  plateBorderFocus: 0x52c492,
+  plateInk: 0xeef1ef,
+  plateMuted: 0xa2b0aa,
+  bubbleBg: 0x1f2522,
+  bubbleBorder: 0x435049,
+  bubbleInk: 0xeef1ef,
+  progressTrack: 0x2c3631,
+  progressFill: 0x52c492,
+  ring: 0x52c492,
+  ringHalo: 0x0c1411,
+  badgeWarn: 0xeab354,
+  badgeAccent: 0x52c492,
+  badgeInfo: 0x69b7e8,
+};
+
+const MAX_TITLE_CHARS = 28;
+const MAX_TITLE_PX = 188;
+const MAX_MODEL_PX = 188;
+const BUBBLE_WRAP_PX = 184;
+const BUBBLE_MAX_PX = 212;
+const GLYPH_SIZE = 12;
+const GLYPH_GAP = 5;
+const PIN_W = 10;
+const PLATE_PAD_X = 8;
+const PLATE_PAD_Y = 4;
+
+/** Mood from a test run shows for this long after the run finished. */
+const MOOD_MS = 90_000;
+
+/** icon: just the activity icon; name: icon and title; full: and the model with its effort. */
+export type Detail = 'icon' | 'name' | 'full';
+
+type AgentStateWithAppearance = AgentState & { appearance?: Partial<Appearance> };
 
 function hash(s: string): number {
   let h = 2166136261;
@@ -19,13 +118,109 @@ function hash(s: string): number {
   return h >>> 0;
 }
 
-/** icon: just the activity icon; name: icon and title; full: and the model with its effort. */
-export type Detail = 'icon' | 'name' | 'full';
+function detectDarkTheme(): boolean {
+  if (typeof document === 'undefined') return false;
+  const pinned = document.documentElement?.dataset.theme;
+  if (pinned === 'dark') return true;
+  if (pinned === 'light') return false;
+  return typeof window !== 'undefined' && Boolean(window.matchMedia?.('(prefers-color-scheme: dark)').matches);
+}
 
-/** Mood from a test run shows for this long after the run finished. */
-const MOOD_MS = 90_000;
+function extractAppearance(raw: unknown): Partial<Appearance> | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const obj = raw as Record<string, unknown>;
+  const out: Partial<Appearance> = {};
+  if (typeof obj.outfit === 'string' && obj.outfit.trim().length > 0) out.outfit = obj.outfit.trim();
+  if (typeof obj.accessory === 'string' && VALID_ACCESSORIES.has(obj.accessory as Appearance['accessory'])) {
+    out.accessory = obj.accessory as Appearance['accessory'];
+  }
+  return out.outfit || out.accessory ? out : undefined;
+}
 
-/** One agent in the office: a little dude that walks tile to tile and acts out its activity. */
+function truncateText(label: Text, raw: string, maxChars: number, maxPx: number): string {
+  const clean = raw.replace(/\s+/g, ' ').trim();
+  if (!clean) {
+    label.text = '';
+    return '';
+  }
+  let candidate = clean.length > maxChars ? `${clean.slice(0, maxChars - 1)}…` : clean;
+  label.text = candidate;
+  if (label.width <= maxPx) return candidate;
+  while (candidate.length > 2 && label.width > maxPx) {
+    candidate = candidate.slice(0, -1);
+    label.text = `${candidate}…`;
+  }
+  return `${candidate}…`;
+}
+
+/** Crisp 12x12 vector activity badge drawn with Pixi Graphics (zero emojis). */
+function drawActivityGlyph(g: Graphics, activity: Activity, cx: number, cy: number, theme: AgentTheme): void {
+  const ink = theme.plateInk;
+  const muted = theme.plateMuted;
+  switch (activity) {
+    case 'think':
+      // Three ascending thought dots
+      g.circle(cx - 3.5, cy + 1.5, 1.3).fill(theme.badgeInfo);
+      g.circle(cx, cy, 1.5).fill(theme.badgeInfo);
+      g.circle(cx + 3.6, cy - 1.5, 1.7).fill(theme.badgeInfo);
+      break;
+    case 'write':
+      // Angled stylus nib + baseline
+      g.moveTo(cx - 4, cy + 3.8).lineTo(cx + 4, cy + 3.8).stroke({ width: 1.2, color: muted });
+      g.moveTo(cx - 2.5, cy + 2).lineTo(cx + 2.8, cy - 3.3).stroke({ width: 1.8, color: theme.badgeAccent });
+      g.circle(cx - 2.8, cy + 2.3, 0.9).fill(ink);
+      break;
+    case 'read':
+      // Small open book
+      g.poly([cx, cy - 2.5, cx - 4.5, cy - 3.5, cx - 4.5, cy + 2.5, cx, cy + 3.5]).stroke({ width: 1.2, color: theme.badgeInfo });
+      g.poly([cx, cy - 2.5, cx + 4.5, cy - 3.5, cx + 4.5, cy + 2.5, cx, cy + 3.5]).stroke({ width: 1.2, color: theme.badgeInfo });
+      break;
+    case 'bash':
+      // Terminal prompt >_
+      g.moveTo(cx - 4, cy - 2.6).lineTo(cx - 0.8, cy).lineTo(cx - 4, cy + 2.6).stroke({ width: 1.4, color: theme.badgeAccent });
+      g.moveTo(cx + 0.5, cy + 2.6).lineTo(cx + 4.4, cy + 2.6).stroke({ width: 1.4, color: ink });
+      break;
+    case 'web':
+      // Minimal globe reticle
+      g.circle(cx, cy, 4.2).stroke({ width: 1.2, color: theme.badgeInfo });
+      g.ellipse(cx, cy, 1.8, 4.2).stroke({ width: 1, color: theme.badgeInfo });
+      g.moveTo(cx - 4.2, cy).lineTo(cx + 4.2, cy).stroke({ width: 1, color: theme.badgeInfo });
+      break;
+    case 'plan':
+      // Checklist bars
+      g.rect(cx - 4, cy - 3.2, 1.8, 1.8).fill(theme.badgeWarn);
+      g.moveTo(cx - 0.8, cy - 2.3).lineTo(cx + 4, cy - 2.3).stroke({ width: 1.2, color: ink });
+      g.rect(cx - 4, cy - 0.7, 1.8, 1.8).fill(theme.badgeAccent);
+      g.moveTo(cx - 0.8, cy + 0.2).lineTo(cx + 3.2, cy + 0.2).stroke({ width: 1.2, color: ink });
+      g.rect(cx - 4, cy + 1.8, 1.8, 1.8).fill(muted);
+      g.moveTo(cx - 0.8, cy + 2.7).lineTo(cx + 4, cy + 2.7).stroke({ width: 1.2, color: muted });
+      break;
+    case 'talk':
+      // Crisp mini speech bubble
+      g.roundRect(cx - 4.5, cy - 3.6, 9, 6.2, 2).stroke({ width: 1.2, color: theme.badgeAccent });
+      g.poly([cx - 2, cy + 2.6, cx - 2.5, cy + 4.4, cx + 0.2, cy + 2.6]).fill(theme.badgeAccent);
+      break;
+    case 'wait':
+      // High-visibility warning badge with exclamation
+      g.circle(cx, cy, 4.8).fill(theme.badgeWarn);
+      g.roundRect(cx - 0.8, cy - 2.9, 1.6, 3.6, 0.8).fill(theme.plateBg);
+      g.circle(cx, cy + 2.4, 0.9).fill(theme.plateBg);
+      break;
+    case 'idle':
+      // Minimal coffee mug silhouette
+      g.roundRect(cx - 3.6, cy - 1.2, 5.8, 5, 1).stroke({ width: 1.2, color: muted });
+      g.arc(cx + 2.2, cy + 1.2, 1.6, -Math.PI / 2, Math.PI / 2).stroke({ width: 1.1, color: muted });
+      g.moveTo(cx - 2, cy - 2.8).lineTo(cx - 2, cy - 4.2).moveTo(cx + 0.4, cy - 2.8).lineTo(cx + 0.4, cy - 4.2).stroke({ width: 1, color: muted });
+      break;
+  }
+}
+
+/** Crisp tiny board-task pin indicator (replaces pin emoji). */
+function drawPinGlyph(g: Graphics, cx: number, cy: number, color: number): void {
+  g.poly([cx, cy - 3.6, cx + 2.6, cy, cx, cy + 3.6, cx - 2.6, cy]).fill(color);
+}
+
+/** One agent in the office: walks tile to tile and acts out its current activity. */
 export class AgentSprite {
   readonly view = new Container();
   state: AgentState;
@@ -37,13 +232,18 @@ export class AgentSprite {
   leaving = false;
   gone = false;
   selected = false;
+
   private hover = false;
+  private dark: boolean;
   /** How much the name plate says at the current zoom; see Office.setZoom. */
   private detail: Detail = 'full';
   /** Another plate is in the way: shrink to the icon unless this agent is the one in focus. */
   private crowded = false;
   /** Size of the plate when shown in full, kept so overlap checks need not re-render it. */
   private fullBox = { x: 0, y: 0, width: 0, height: 0 };
+  private plateW = 28;
+  private plateH = 20;
+  private showPin = false;
 
   private path: Tile[] = [];
   private body = new Graphics();
@@ -59,55 +259,148 @@ export class AgentSprite {
   private bubbleText: Text;
   private progressBar = new Graphics();
   private bubbleUntil = 0;
+  private currentBubbleText = '';
   private teamStage?: string;
   private teamProgress = 0;
   private t = Math.random() * 10;
   private skin: number;
   private hair: number;
   private small: boolean;
+  private appearance?: Partial<Appearance>;
+
+  // Dirty-flag caches so idle agents do not clear/redraw Graphics every frame
+  private lastPoseKey = '';
+  private lastLookKey = '';
+  private lastDetail: Detail | '' = '';
+  private lastDrawDark: boolean | null = null;
+  private lastRingKey = '';
+  private lastProgressKey = '';
+  private lastLayoutKey = '';
+  private lastHitKey = '';
+  private bodyDirty = true;
 
   constructor(state: AgentState, spawn: Tile) {
     this.state = state;
     this.pos = { ...spawn };
+    this.dark = detectDarkTheme();
     const h = hash(state.id);
     this.skin = SKIN[h % SKIN.length];
     this.hair = HAIR[(h >>> 8) % HAIR.length];
-    this.small = !!state.parentId;
+    this.small = Boolean(state.parentId);
+    this.appearance = extractAppearance((state as AgentStateWithAppearance).appearance);
 
-    this.name = new Text({ text: '', style: { fontFamily: 'Inter, system-ui, sans-serif', fontSize: 11, fontWeight: '600', fill: 0xffffff } });
-    this.name.anchor.set(0.5, 1);
-    this.modelText = new Text({ text: '', style: { fontFamily: 'Inter, system-ui, sans-serif', fontSize: 9, fontWeight: '600', fill: 0xffc56b } });
+    const theme = this.theme();
+    this.name = new Text({
+      text: '',
+      style: {
+        fontFamily: 'Inter, ui-sans-serif, system-ui, sans-serif',
+        fontSize: 11,
+        fontWeight: '600',
+        fill: theme.plateInk,
+      },
+    });
+    this.name.anchor.set(0, 1);
+
+    this.modelText = new Text({
+      text: '',
+      style: {
+        fontFamily: 'Inter, ui-sans-serif, system-ui, sans-serif',
+        fontSize: 9,
+        fontWeight: '600',
+        fill: theme.plateMuted,
+      },
+    });
     this.modelText.anchor.set(0.5, 1);
+
     this.bubbleText = new Text({
       text: '',
-      style: { fontFamily: 'Inter, system-ui, sans-serif', fontSize: 11, fill: 0x1f2430, wordWrap: true, wordWrapWidth: 170 },
+      style: {
+        fontFamily: 'Inter, ui-sans-serif, system-ui, sans-serif',
+        fontSize: 11,
+        fill: theme.bubbleInk,
+        wordWrap: true,
+        wordWrapWidth: BUBBLE_WRAP_PX,
+        breakWords: true,
+      },
     });
     this.bubbleText.anchor.set(0.5, 1);
+
     this.bubble.addChild(this.bubbleBg, this.bubbleText, this.progressBar);
+    this.bubble.visible = false;
     this.view.addChild(this.ring, this.body, this.namePlate, this.name, this.modelText, this.bubble);
     this.view.eventMode = 'static';
     this.view.cursor = 'pointer';
     this.view.on('pointerover', () => this.setHover(true));
     this.view.on('pointerout', () => this.setHover(false));
-    this.apply(state);
+
+    this.relabel();
+    this.updateHitArea();
+    this.draw();
+  }
+
+  private theme(): AgentTheme {
+    return this.dark ? DARK_THEME : LIGHT_THEME;
+  }
+
+  /** Switch canvas typography, plates, bubbles, badges, and selection ring between light and dark themes. */
+  setTheme(dark: boolean): void {
+    const next = Boolean(dark);
+    if (next === this.dark) return;
+    this.dark = next;
+    const theme = this.theme();
+    this.name.style.fill = theme.plateInk;
+    this.modelText.style.fill = theme.plateMuted;
+    this.bubbleText.style.fill = theme.bubbleInk;
+    this.bodyDirty = true;
+    this.lastRingKey = '';
+    this.lastProgressKey = '';
+    this.relabel();
+    if (this.currentBubbleText) {
+      this.paintBubble(this.currentBubbleText);
+    }
+    this.draw();
+  }
+
+  /** Override custom employee outfit color and/or accessory on the sprite. */
+  setAppearance(appearance?: Appearance): void {
+    const next = extractAppearance(appearance);
+    const prevKey = `${this.appearance?.outfit ?? ''}|${this.appearance?.accessory ?? ''}`;
+    const nextKey = `${next?.outfit ?? ''}|${next?.accessory ?? ''}`;
+    if (prevKey === nextKey) return;
+    this.appearance = next;
+    this.bodyDirty = true;
   }
 
   apply(state: AgentState): void {
     const changed = state.activity !== this.state.activity || state.detail !== this.state.detail;
-    if (state.activity !== this.state.activity) this.since = performance.now();
+    const stateAppearance = extractAppearance((state as AgentStateWithAppearance).appearance);
+    if (stateAppearance) {
+      this.appearance = stateAppearance;
+    }
+    if (state.activity !== this.state.activity) {
+      this.since = performance.now();
+      this.bodyDirty = true;
+    }
     this.state = state;
-    this.small = !!state.parentId;
+    this.small = Boolean(state.parentId);
     this.relabel();
-    if (changed && state.detail) this.say(state.detail);
+    if (changed) {
+      const nextDetail = (state.detail ?? '').trim();
+      if (nextDetail) this.say(nextDetail);
+    }
   }
 
   setSelected(on: boolean): void {
+    if (this.selected === on) return;
     this.selected = on;
+    this.lastRingKey = '';
     this.relabel();
   }
 
   private setHover(on: boolean): void {
+    if (this.hover === on) return;
     this.hover = on;
+    this.lastRingKey = '';
     this.relabel();
   }
 
@@ -115,6 +408,7 @@ export class AgentSprite {
   setDetail(detail: Detail): void {
     if (detail === this.detail) return;
     this.detail = detail;
+    this.bodyDirty = true;
     this.relabel();
   }
 
@@ -137,40 +431,111 @@ export class AgentSprite {
 
   private relabel(): void {
     const state = this.state;
+    const theme = this.theme();
     const compact = !this.focused && (state.activity === 'idle' || this.detail === 'icon' || this.crowded);
-    const title = state.title.length > 26 ? state.title.slice(0, 25) + '…' : state.title;
-    const pin = state.taskId ? '📌 ' : '';
-    // A compact plate still says what the agent is doing: a waiting hand must not look like a coffee break.
-    this.name.text = compact ? ICON[state.activity] : `${ICON[state.activity]} ${pin}${title}`;
-    const model = describeModel(state.source, state.model).label;
-    this.modelText.text = compact || (this.detail === 'name' && !this.focused) ? '' : state.effort ? `${model} · ${state.effort}` : model;
-    const w = Math.max(this.name.width, this.modelText.width);
-    const h = this.name.height + (this.modelText.text ? this.modelText.height : 0);
+    const showPin = !compact && Boolean(state.taskId);
+    this.showPin = showPin;
+
+    if (compact) {
+      this.name.text = '';
+      this.modelText.text = '';
+    } else {
+      truncateText(this.name, state.title, MAX_TITLE_CHARS, MAX_TITLE_PX);
+      const model = describeModel(state.source, state.model).label;
+      const showModel = this.focused || this.detail === 'full';
+      const rawModel = showModel ? (state.effort ? `${model} · ${state.effort}` : model) : '';
+      truncateText(this.modelText, rawModel, 40, MAX_MODEL_PX);
+    }
+
+    const row1W = compact ? GLYPH_SIZE : GLYPH_SIZE + GLYPH_GAP + (showPin ? PIN_W : 0) + this.name.width;
+    const row2W = this.modelText.text ? this.modelText.width : 0;
+    const contentW = Math.max(row1W, row2W);
+    const row1H = compact ? GLYPH_SIZE : Math.max(GLYPH_SIZE + 1, this.name.height);
+    const row2H = this.modelText.text ? this.modelText.height + 1 : 0;
+
+    const plateW = Math.ceil(contentW + PLATE_PAD_X * 2);
+    const plateH = Math.ceil(row1H + row2H + PLATE_PAD_Y * 2);
+    this.plateW = plateW;
+    this.plateH = plateH;
+
+    const borderColor = this.focused ? theme.plateBorderFocus : theme.plateBorder;
     this.namePlate.clear();
-    this.namePlate.roundRect(-w / 2 - 6, -h - 2, w + 12, h + 4, 6).fill({ color: 0x1f2430, alpha: 0.8 });
-    if (!this.crowded || this.focused) this.fullBox = { x: -w / 2 - 6, y: -h - 2, width: w + 12, height: h + 4 };
+    this.namePlate
+      .roundRect(-plateW / 2, -plateH, plateW, plateH, compact ? 7 : 6)
+      .fill({ color: theme.plateBg, alpha: 0.94 })
+      .stroke({ width: this.focused ? 1.5 : 1, color: borderColor, alpha: 0.95 });
+
+    const row1CenterY = -plateH + PLATE_PAD_Y + row1H / 2;
+    const row1StartX = -row1W / 2;
+    drawActivityGlyph(this.namePlate, state.activity, row1StartX + GLYPH_SIZE / 2, row1CenterY, theme);
+    if (showPin) {
+      drawPinGlyph(this.namePlate, row1StartX + GLYPH_SIZE + GLYPH_GAP + 3, row1CenterY, theme.badgeAccent);
+    }
+    this.name.position.set(
+      Math.round(row1StartX + GLYPH_SIZE + GLYPH_GAP + (showPin ? PIN_W : 0)),
+      Math.round(this.top - 4 - PLATE_PAD_Y - row2H),
+    );
+    this.modelText.position.set(0, Math.round(this.top - 4 - PLATE_PAD_Y));
+
+    if (!this.crowded || this.focused) {
+      this.fullBox = { x: -plateW / 2, y: -plateH, width: plateW, height: plateH };
+    }
+    this.lastLayoutKey = '';
+    this.updateHitArea();
+  }
+
+  private paintBubble(text: string): void {
+    const theme = this.theme();
+    this.bubbleText.text = text;
+    const hasBar = Boolean(this.teamStage);
+    const w = Math.max(46, Math.min(BUBBLE_MAX_PX, Math.ceil(this.bubbleText.width) + 20));
+    const hgt = Math.max(22, Math.ceil(this.bubbleText.height) + (hasBar ? 20 : 12));
+    this.bubbleBg.clear();
+    this.bubbleBg
+      .roundRect(-w / 2, -hgt - 5, w, hgt, 7)
+      .fill({ color: theme.bubbleBg, alpha: 0.97 })
+      .stroke({ width: 1, color: theme.bubbleBorder, alpha: 0.95 });
+    this.bubbleBg
+      .poly([-5, -5, 5, -5, 0, 2])
+      .fill({ color: theme.bubbleBg, alpha: 0.97 });
+    this.bubbleBg
+      .moveTo(-5, -5).lineTo(0, 2).lineTo(5, -5)
+      .stroke({ width: 1, color: theme.bubbleBorder, alpha: 0.95 });
+    this.bubbleText.position.set(0, hasBar ? -16 : -10);
+    this.lastProgressKey = '';
   }
 
   say(text: string, ms = 6000): void {
-    this.bubbleText.text = text;
-    const hasBar = !!this.teamStage;
-    const w = Math.min(190, this.bubbleText.width + 16);
-    const hgt = this.bubbleText.height + (hasBar ? 18 : 10);
-    this.bubbleBg.clear();
-    this.bubbleBg.roundRect(-w / 2, -hgt - 4, w, hgt, 8).fill({ color: 0xffffff, alpha: 0.96 });
-    this.bubbleBg.poly([-5, -4, 5, -4, 0, 3]).fill({ color: 0xffffff, alpha: 0.96 });
-    this.bubbleText.position.set(0, hasBar ? -15 : -9);
+    const trimmed = typeof text === 'string' ? text.trim() : '';
+    if (!trimmed) {
+      this.currentBubbleText = '';
+      this.bubbleText.text = '';
+      this.bubbleBg.clear();
+      this.progressBar.clear();
+      this.lastProgressKey = '';
+      this.bubbleUntil = 0;
+      this.bubble.visible = false;
+      return;
+    }
+    this.currentBubbleText = trimmed;
+    this.paintBubble(trimmed);
     this.bubbleUntil = performance.now() + ms;
   }
 
   setTeamStage(stageText?: string, progress?: number): void {
-    this.teamStage = stageText;
+    const trimmed = typeof stageText === 'string' ? stageText.trim() : '';
+    this.teamStage = trimmed || undefined;
     this.teamProgress = progress ?? 0.5;
-    if (stageText) {
-      this.say(stageText, 1_000_000);
+    this.lastProgressKey = '';
+    if (trimmed) {
+      this.say(trimmed, 1_000_000);
     } else {
-      this.bubbleUntil = 0;
+      this.currentBubbleText = '';
+      this.bubbleText.text = '';
+      this.bubbleBg.clear();
       this.progressBar.clear();
+      this.bubbleUntil = 0;
+      this.bubble.visible = false;
     }
   }
 
@@ -180,6 +545,7 @@ export class AgentSprite {
     const from = { x: Math.round(this.pos.x - 0.5), y: Math.round(this.pos.y - 0.5) };
     const route = findPath(from, tile);
     this.path = route.map((p) => ({ x: p.x + 0.5, y: p.y + 0.5 }));
+    this.bodyDirty = true;
   }
 
   /** Skip the walk and appear at the destination right away. */
@@ -187,6 +553,7 @@ export class AgentSprite {
     const last = this.path[this.path.length - 1];
     if (last) this.pos = { ...last };
     this.path = [];
+    this.bodyDirty = true;
   }
 
   get walking(): boolean {
@@ -225,48 +592,132 @@ export class AgentSprite {
     this.view.zIndex = depth(this.pos.x, this.pos.y) + 2;
     this.draw();
 
-    const bubbleOn = performance.now() < this.bubbleUntil || this.state.activity === 'wait' || this.selected || !!this.teamStage;
+    const hasText = this.currentBubbleText.length > 0;
+    const bubbleWanted = performance.now() < this.bubbleUntil || this.state.activity === 'wait' || this.selected || Boolean(this.teamStage);
+    const bubbleOn = hasText && bubbleWanted;
     this.bubble.visible = bubbleOn;
 
     if (this.teamStage && bubbleOn) {
-      const w = Math.min(190, this.bubbleText.width + 16);
-      const barW = w - 16;
+      const w = Math.max(46, Math.min(BUBBLE_MAX_PX, Math.ceil(this.bubbleText.width) + 20));
+      const barW = Math.max(24, w - 20);
       const progress = this.teamProgress > 0 ? this.teamProgress : (Math.sin(this.t * 3) + 1) / 2;
+      const clamped = Math.min(1, Math.max(0.05, progress));
+      const pKey = `${barW}|${Math.round(clamped * 40)}|${this.dark ? 1 : 0}`;
+      if (pKey !== this.lastProgressKey) {
+        const theme = this.theme();
+        this.progressBar.clear();
+        this.progressBar.roundRect(-barW / 2, -10, barW, 4, 2).fill(theme.progressTrack);
+        this.progressBar.roundRect(-barW / 2, -10, barW * clamped, 4, 2).fill(theme.progressFill);
+        this.lastProgressKey = pKey;
+      }
+    } else if (this.lastProgressKey !== 'empty') {
       this.progressBar.clear();
-      this.progressBar.roundRect(-barW / 2, -10, barW, 4, 2).fill(0xdcded4);
-      this.progressBar.roundRect(-barW / 2, -10, barW * Math.min(1, Math.max(0.05, progress)), 4, 2).fill(0x10a37f);
-    } else {
-      this.progressBar.clear();
+      this.lastProgressKey = 'empty';
     }
 
-    const top = this.top - 4;
-    const modelH = this.modelText.text ? this.modelText.height : 0;
-    this.modelText.position.set(0, top);
-    this.name.position.set(0, top - modelH);
-    this.namePlate.position.set(0, top);
-    this.bubble.position.set(0, top - modelH - this.name.height - 6);
+    const layoutKey = `${Math.round(this.top)}|${this.plateW}|${this.plateH}|${this.showPin ? 1 : 0}|${this.modelText.text ? 1 : 0}`;
+    if (layoutKey !== this.lastLayoutKey) {
+      const plateBottom = Math.round(this.top - 4);
+      const row2H = this.modelText.text ? this.modelText.height + 1 : 0;
+      const row1W = this.name.text || this.showPin
+        ? GLYPH_SIZE + GLYPH_GAP + (this.showPin ? PIN_W : 0) + this.name.width
+        : GLYPH_SIZE;
+      const textX = Math.round(-row1W / 2 + GLYPH_SIZE + GLYPH_GAP + (this.showPin ? PIN_W : 0));
+      this.namePlate.position.set(0, plateBottom);
+      this.modelText.position.set(0, plateBottom - PLATE_PAD_Y);
+      this.name.position.set(textX, plateBottom - PLATE_PAD_Y - row2H);
+      this.bubble.position.set(0, plateBottom - this.plateH - 8);
+      this.lastLayoutKey = layoutKey;
+      this.updateHitArea();
+    }
+  }
+
+  private animationBucket(kind: ReturnType<typeof describeModel>['kind'], mood: Mood | undefined, busyFor: number): number {
+    const a = this.state.activity;
+    if (this.walking) return Math.floor(this.t * 20);
+    if (this.seated && a === 'write') return Math.floor(this.t * 16);
+    if (a === 'wait') return Math.floor(this.t * 12);
+    if (a === 'talk') return Math.floor(this.t * 10);
+    if (kind === 'antigravity') return Math.floor(this.t * 10);
+    if (mood === 'fail') return Math.floor(this.t * 6);
+    if (a === 'web') return Math.floor(this.t * 4);
+    if (a === 'bash' && busyFor > 20) return Math.floor(this.t * 2);
+    if (a === 'idle' && busyFor > 120) return Math.floor(this.t * 2);
+    // Static settled poses (idle, think, read, plan) skip per-frame redraws completely.
+    return 0;
+  }
+
+  private updateHitArea(): void {
+    const plateBottom = this.top - 4;
+    const plateTop = plateBottom - this.plateH;
+    const halfW = Math.max(20, Math.ceil(this.plateW / 2));
+    const minY = Math.min(-46, Math.floor(plateTop));
+    const maxY = 8;
+    const hitKey = `${halfW}|${minY}|${maxY}`;
+    if (hitKey === this.lastHitKey) return;
+    this.view.hitArea = new Rectangle(-halfW, minY, halfW * 2, maxY - minY);
+    this.lastHitKey = hitKey;
   }
 
   private draw(): void {
-    const g = this.body;
     const info = describeModel(this.state.source, this.state.model);
-    const look: Look = { kind: info.kind, shirt: SOURCE_COLOR[this.state.source], skin: this.skin, hair: this.hair };
+    const baseColor = SOURCE_COLOR[this.state.source];
+    const shirt = parseHexColor(this.appearance?.outfit, baseColor);
+    const accessory = this.appearance?.accessory;
     const sc = (this.small ? 0.78 : 1) * (KIND_SCALE[info.kind] ?? 1);
     const mood = this.state.mood && Date.now() - (this.state.moodAt ?? 0) < MOOD_MS ? this.state.mood : undefined;
-    g.clear();
-    g.scale.set(sc);
-    const top = drawCharacter(g, look, {
-      t: this.t,
-      activity: this.state.activity,
-      walking: this.walking,
-      seated: this.seated,
-      mood,
-      busyFor: (performance.now() - this.since) / 1000,
-    });
-    this.top = top * sc;
+    const busyFor = (performance.now() - this.since) / 1000;
+    const animBucket = this.animationBucket(info.kind, mood, busyFor);
+    const busyFlag = `${this.state.activity === 'bash' && busyFor > 20 ? 'b' : ''}${this.state.activity === 'idle' && busyFor > 120 ? 'z' : ''}`;
 
-    this.ring.clear();
-    if (this.selected) this.ring.ellipse(0, 0, 16, 8).stroke({ width: 2, color: 0xffc56b });
+    const poseKey = `${this.state.activity}|${this.walking ? 1 : 0}|${this.seated ? 1 : 0}|${mood ?? ''}|${busyFlag}|${animBucket}`;
+    const lookKey = `${info.kind}|${this.state.source}|${shirt}|${this.skin}|${this.hair}|${accessory ?? ''}|${sc}`;
+
+    if (
+      this.bodyDirty ||
+      poseKey !== this.lastPoseKey ||
+      lookKey !== this.lastLookKey ||
+      this.detail !== this.lastDetail ||
+      this.dark !== this.lastDrawDark
+    ) {
+      const look: Look = {
+        kind: info.kind,
+        shirt,
+        skin: this.skin,
+        hair: this.hair,
+        accessory,
+        source: this.state.source,
+      };
+      const g = this.body;
+      g.clear();
+      g.scale.set(sc);
+      const top = drawCharacter(g, look, {
+        t: animBucket === 0 ? 0 : this.t,
+        activity: this.state.activity,
+        walking: this.walking,
+        seated: this.seated,
+        mood,
+        busyFor,
+      });
+      this.top = top * sc;
+      this.bodyDirty = false;
+      this.lastPoseKey = poseKey;
+      this.lastLookKey = lookKey;
+      this.lastDetail = this.detail;
+      this.lastDrawDark = this.dark;
+    }
+
+    const ringKey = `${this.selected ? 1 : 0}|${this.hover ? 1 : 0}|${this.dark ? 1 : 0}`;
+    if (ringKey !== this.lastRingKey) {
+      const theme = this.theme();
+      this.ring.clear();
+      if (this.selected) {
+        this.ring.ellipse(0, 0, 17, 8.5).stroke({ width: 3.5, color: theme.ringHalo, alpha: 0.65 });
+        this.ring.ellipse(0, 0, 17, 8.5).stroke({ width: 2, color: theme.ring });
+      } else if (this.hover) {
+        this.ring.ellipse(0, 0, 16, 8).stroke({ width: 1.5, color: theme.ring, alpha: 0.55 });
+      }
+      this.lastRingKey = ringKey;
+    }
   }
 }
-

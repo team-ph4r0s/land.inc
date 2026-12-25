@@ -1,34 +1,55 @@
 <!doctype html>
 <html lang="ru">
 <head>
-  <meta charset="utf-8">
-  <title>Office 1.5 Panel & Component Regression Checks</title>
-  <link rel="stylesheet" href="/src/style.css">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="darkreader-lock" />
+  <meta name="color-scheme" content="light dark" />
+  <title>land.inc 2.0 — Проверка панелей и компонентов</title>
+  <link rel="stylesheet" href="../src/style.css" />
 </head>
 <body>
-  <div class="test-header">
-    <h2>Office 1.5 Test Stand</h2>
-    <output id="checks">Running…</output>
-  </div>
+  <div class="app-shell">
+    <header class="app-bar">
+      <div class="brand">
+        <strong>land<span>.inc</span></strong>
+      </div>
+      <div class="bar-actions">
+        <button type="button" class="version-pill" id="office-version" aria-label="Обновления">2.0.0</button>
+      </div>
+    </header>
+    <div id="connection-banner" class="connection-banner" hidden aria-live="polite"></div>
 
-  <div id="test-sandbox">
-    <div id="mcp-slot"></div>
-    <aside id="sidebar"></aside>
+    <div class="test-header">
+      <h2>Регрессионная проверка панелей и компонентов</h2>
+      <output id="checks">Выполняется…</output>
+    </div>
+
+    <div class="test-sandbox">
+      <div id="webgl-fallback" class="webgl-fallback" hidden></div>
+      <aside id="sidebar" aria-label="Панель управления"></aside>
+    </div>
   </div>
 
 <script type="module">
-import { TaskBoardPanel } from '/src/board.ts';
-import { Sidebar } from '/src/ui.ts';
-import { MeetingPanel } from '/src/meeting.ts';
-import { SettingsPanel } from '/src/settings.ts';
-import { McpMenuComponent, renderContextBudgetGauge } from '/src/mcp-menu.ts';
-import { modelSelect } from '/src/ui-kit.ts';
-import { openAgentConstructor, ROLE_TEMPLATES } from '/src/agent-constructor.ts';
-import { store } from '/src/store.ts';
-import { OfficeResidents } from '/src/residents.ts';
-import { SCRIPTS } from '/src/resident-life.ts';
+import { EXECUTOR_IDS, MCP_IDS } from '@land/protocol';
 import { Container } from 'pixi.js';
-import { walkable } from '/src/layout.ts';
+import { TaskBoardPanel } from '../src/board.ts';
+import { Sidebar } from '../src/ui.ts';
+import { MeetingPanel } from '../src/meeting.ts';
+import { SettingsPanel } from '../src/settings.ts';
+import { McpMenuComponent, renderContextBudgetGauge } from '../src/mcp-menu.ts';
+import { modelSelect } from '../src/ui-kit.ts';
+import { openAgentConstructor, ROLE_TEMPLATES } from '../src/agent-constructor.ts';
+import { store } from '../src/store.ts';
+import { buildScene } from '../src/scene.ts';
+import { buildCampus } from '../src/campus.ts';
+import { Office } from '../src/office.ts';
+import { OfficeResidents } from '../src/residents.ts';
+import { SCRIPTS } from '../src/resident-life.ts';
+import { walkable } from '../src/layout.ts';
+
+const PROJECT_PATH = 'demo/atlas-web';
 
 const checks = [];
 const check = (condition, name) => {
@@ -41,7 +62,7 @@ const check = (condition, name) => {
 
 try {
   // =========================================================
-  // 1. TaskBoardPanel (Conversations, draft, streaming caret)
+  // 1. TaskBoardPanel (разговоры, черновики, ответы)
   // =========================================================
   const sent = [];
   const send = (m) => { sent.push(m); return true; };
@@ -50,11 +71,24 @@ try {
 
   const panel = new TaskBoardPanel(sidebar.tasksPane, send, () => {});
   const config = {
-    projects: ['C:/test'],
+    projects: [PROJECT_PATH],
     outsideGit: [],
-    executors: Object.fromEntries(['codex','claude','antigravity'].map((e) => [e, { available: true, models: [{ id: 'test', label: 'Test' }] }]))
+    executors: Object.fromEntries(
+      EXECUTOR_IDS.map((ex) => [ex, { available: true, models: [{ id: `demo-${ex}`, label: `Demo ${ex}`, efforts: ['low', 'high'] }] }]),
+    ),
   };
-  const root = { id: 'root', prompt: 'Длинный ответ', result: 'Начало\n' + 'строка\n'.repeat(1500) + 'КОНЕЦ', cwd: 'C:/test', executor: 'codex', model: 'test', access: 'read', status: 'done', createdAt: 1, agentId: 'session' };
+  const root = {
+    id: 'root',
+    prompt: 'Длинный ответ',
+    result: 'Начало\n' + 'строка\n'.repeat(1500) + 'КОНЕЦ',
+    cwd: PROJECT_PATH,
+    executor: 'codex',
+    model: 'demo-codex',
+    access: 'read',
+    status: 'done',
+    createdAt: 1,
+    agentId: 'session',
+  };
   const other = { ...root, id: 'other', createdAt: 2, prompt: 'Другой разговор' };
   panel.setBoard(config, [other, root]);
 
@@ -107,21 +141,22 @@ try {
   check(sent.at(-1)?.taskId === 'reply', 'next reply targets latest turn');
 
   // =========================================================
-  // 2. Model Selector (modelSelect: optgroups, custom, efforts, rescan)
+  // 2. modelSelect (все 5 провайдеров, своя модель, усилия, rescan)
   // =========================================================
-  let rescanFired = false;
-  let selectedModel = 'claude-3-7-sonnet';
+  let selectedModel = 'claude-sonnet-4-6';
   let selectedExecutor = 'claude';
   let selectedEffort = 'high';
 
   const testCatalog = {
-    updatedAt: Date.now(),
+    scannedAt: Date.now(),
+    notes: {},
     models: [
-      { id: 'claude-3-7-sonnet', name: 'Claude 3.7 Sonnet', provider: 'claude', description: 'Гибридное мышление', contextTokens: 200000, maxOutputTokens: 64000, efforts: ['low', 'medium', 'high'] },
-      { id: 'gpt-5-codex', name: 'GPT-5 Codex', provider: 'codex', description: 'Инженерная модель', contextTokens: 256000, efforts: ['low', 'high', 'xhigh'] },
-      { id: 'gemini-2.5-pro', name: 'Gemini 2.5 Pro', provider: 'antigravity', description: 'Глубокий анализ', contextTokens: 1000000 }
+      { id: 'claude-sonnet-4-6', label: 'Claude Sonnet 4.6', executor: 'claude', origin: 'builtin', efforts: ['low', 'medium', 'high'], defaultEffort: 'medium' },
+      { id: 'gpt-5-codex', label: 'GPT-5 Codex', executor: 'codex', origin: 'builtin', efforts: ['low', 'high', 'xhigh'], defaultEffort: 'high' },
+      { id: 'agy-pro', label: 'Antigravity Pro', executor: 'antigravity', origin: 'cli' },
+      { id: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro', executor: 'gemini', origin: 'builtin', efforts: ['low', 'high'] },
+      { id: 'qwen2.5-coder:32b', label: 'Qwen 2.5 Coder 32B', executor: 'ollama', origin: 'cli' },
     ],
-    aliases: { 'default': 'claude-3-7-sonnet' }
   };
   store.setCatalog(testCatalog);
 
@@ -130,268 +165,311 @@ try {
 
   const ctrl = modelSelect({
     container: modelContainer,
-    catalog: testCatalog,
-    currentModel: selectedModel,
-    currentExecutor: selectedExecutor,
-    currentEffort: selectedEffort,
-    allowRescan: true,
+    send,
+    initialExecutor: selectedExecutor,
+    initialModel: selectedModel,
+    initialEffort: selectedEffort,
+    showUnified: true,
+    showEffort: true,
     onChange: (info) => {
       selectedModel = info.model;
       selectedExecutor = info.executor;
-      selectedEffort = info.effort;
+      selectedEffort = info.effort ?? '';
     },
-    onRescan: () => {
-      rescanFired = true;
-    }
   });
 
   const optgroups = modelContainer.querySelectorAll('optgroup');
-  check(optgroups.length === 3, 'modelSelect has 3 provider optgroups');
-  const labels = Array.from(optgroups).map(g => g.label);
-  check(labels.includes('Claude Code') && labels.includes('Codex') && labels.includes('Antigravity'), 'optgroup labels match providers');
+  check(optgroups.length === 5, 'modelSelect has 5 provider optgroups');
+  const labels = Array.from(optgroups).map((g) => g.label);
+  check(
+    labels.includes('Claude Code')
+      && labels.includes('Codex')
+      && labels.includes('Antigravity')
+      && labels.includes('Gemini CLI')
+      && labels.includes('Ollama'),
+    'optgroup labels match all 5 providers',
+  );
 
+  const selectEl = modelContainer.querySelector('.model-select');
   const customOption = modelContainer.querySelector('option[value="__custom__"]');
   check(!!customOption, 'modelSelect has custom model option');
 
   const customInput = modelContainer.querySelector('.model-custom-input');
   check(customInput && customInput.hidden, 'custom input hidden initially');
 
-  ctrl.selectEl.value = '__custom__';
-  ctrl.selectEl.dispatchEvent(new Event('change'));
+  selectEl.value = '__custom__';
+  selectEl.dispatchEvent(new Event('change'));
   check(!customInput.hidden, 'custom input revealed when custom chosen');
 
-  ctrl.setModel('gpt-5-codex');
-  check(selectedExecutor === 'codex', 'selecting model auto-updates executor');
-  check(ctrl.effortSelectEl && !ctrl.effortSelectEl.disabled, 'effort dropdown adapted for gpt-5-codex');
+  ctrl.setValue('codex', 'gpt-5-codex', 'high');
+  check(ctrl.getValue().executor === 'codex' && ctrl.getValue().model === 'gpt-5-codex', 'setValue updates executor and model');
+  const effortSelectEl = modelContainer.querySelector('.effort-select');
+  check(effortSelectEl && !effortSelectEl.disabled, 'effort dropdown enabled for gpt-5-codex');
 
-  ctrl.rescanBtn?.click();
-  check(rescanFired, 'model rescan button triggers rescan handler');
+  const sentBeforeRescan = sent.length;
+  modelContainer.querySelector('.btn-rescan')?.click();
+  check(sent.length > sentBeforeRescan && sent.at(-1)?.type === 'models.rescan', 'rescan button sends models.rescan');
+
+  ctrl.destroy();
+  modelContainer.remove();
 
   // =========================================================
-  // 3. Employees & Agent Profile Cards (ui.ts)
+  // 3. Сотрудники и карточки профилей (ui.ts)
   // =========================================================
-  sidebar.showTab('office');
+  sidebar.show('office');
   check(!sidebarEl.querySelector('.pane.office').hidden, 'office tab opens');
 
   const sampleAgents = [
     {
       id: 'agent-1',
-      name: 'Архитектор Клод',
+      name: 'Архитектор Анна',
       role: 'architect',
-      goal: 'Проектировать масштабируемые системы',
-      backstory: 'Опытный системный инженер с десятилетним стажем в высоконагруженных распределенных системах и микросервисах.',
+      goal: 'Проектировать масштабируемые модули',
+      backstory: 'Системный инженер с большим опытом в распределённых сервисах, контрактах API и надёжной архитектуре.',
+      expectedOutputFormat: 'Спецификация со схемами Mermaid и интерфейсами TypeScript.',
       executor: 'claude',
-      model: 'claude-3-7-sonnet',
-      reasoningEffort: 'high',
-      access: 'full',
-      appearance: { outfit: '#d97757', accessory: 'glasses' },
-      mcpServers: ['github', 'filesystem'],
-      advanced: { temperature: 'strict', contextBudget: { maxInputChars: 400000, maxOutputChars: 64000, overflow: 'compact' }, retries: 2, timeoutMs: 900000, allowedPaths: ['src/**'], ignoredPaths: ['node_modules/**'], cliFlags: [] },
+      model: 'claude-sonnet-4-6',
+      effort: 'high',
+      access: 'write',
+      appearance: { outfit: '#a34e2c', accessory: 'glasses' },
+      mcp: ['markitdown', 'context-budget'],
+      advanced: {
+        temperature: 'strict',
+        contextBudget: { maxInputChars: 400000, maxOutputChars: 64000, overflow: 'compact' },
+        retries: 2,
+        timeoutMs: 900000,
+        allowedPaths: ['src/**'],
+        ignoredPaths: ['node_modules/**'],
+        cliFlags: [],
+      },
       createdAt: Date.now() - 10000,
-      updatedAt: Date.now()
+      updatedAt: Date.now(),
     },
     {
       id: 'agent-2',
-      name: 'Кодекс Кодер',
+      name: 'Разработчик Виктор',
       role: 'coder',
-      goal: 'Писать надежный код без багов',
-      backstory: 'Фанат чистого кода и автоматических тестов.',
-      executor: 'codex',
-      model: 'gpt-5-codex',
-      reasoningEffort: 'xhigh',
+      goal: 'Писать чистый и проверенный код',
+      backstory: 'Предпочитает строгую типизацию и автоматические проверки.',
+      expectedOutputFormat: 'Готовые файлы с кодом и тестами.',
+      executor: 'ollama',
+      model: 'qwen2.5-coder:32b',
       access: 'read',
-      appearance: { outfit: '#10a37f', accessory: 'cap' },
-      mcpServers: ['git'],
-      advanced: { temperature: 'balanced', contextBudget: { maxInputChars: 250000, maxOutputChars: 32000, overflow: 'trim' }, retries: 1, timeoutMs: 300000, allowedPaths: [], ignoredPaths: [], cliFlags: [] },
+      appearance: { outfit: '#1d6346', accessory: 'cap' },
+      mcp: ['agentic-shield'],
+      advanced: {
+        temperature: 'balanced',
+        contextBudget: { maxInputChars: 250000, maxOutputChars: 32000, overflow: 'trim' },
+        retries: 1,
+        timeoutMs: 300000,
+        allowedPaths: [],
+        ignoredPaths: [],
+        cliFlags: [],
+      },
       createdAt: Date.now() - 5000,
-      updatedAt: Date.now()
-    }
+      updatedAt: Date.now(),
+    },
   ];
 
   store.setAgents(sampleAgents);
-  sidebar.renderAgents(new Map(), new Map());
+  sidebar.render(new Map(), new Map());
 
   const agentCards = sidebarEl.querySelectorAll('.agent-card');
   check(agentCards.length === 2, '2 employee cards rendered');
 
   const firstCard = agentCards[0];
-  const avatar = firstCard.querySelector('.agent-avatar.avatar-claude');
-  check(!!avatar, 'avatar has claude provider class');
+  check(!!firstCard.querySelector('.agent-avatar.avatar-claude'), 'avatar has claude provider class');
+  check(!!agentCards[1].querySelector('.agent-avatar.avatar-ollama'), 'avatar has ollama provider class');
 
   const rolePill = firstCard.querySelector('.role-pill');
   check(rolePill && rolePill.textContent.includes('Архитектор'), 'role pill shows human label');
-
-  const modelBadge = firstCard.querySelector('.model-badge');
-  check(!!modelBadge, 'card contains model badge');
-
-  const mcpBadge = firstCard.querySelector('.agent-mcp-indicator');
-  check(mcpBadge && mcpBadge.textContent.includes('2/'), 'card shows active MCP count');
+  check(!!firstCard.querySelector('.badge.model'), 'card contains model badge');
+  const mcpBadge = firstCard.querySelector('.badge.mcp');
+  check(mcpBadge && mcpBadge.textContent.includes(`2/${MCP_IDS.length} MCP`), 'card shows active MCP count');
 
   const backstoryPreview = firstCard.querySelector('.backstory-preview');
   check(backstoryPreview && !backstoryPreview.classList.contains('expanded'), 'backstory collapsed by default');
   firstCard.querySelector('.backstory-toggle')?.click();
-  check(backstoryPreview.classList.contains('expanded'), 'backstory expands on toggle click');
+  check(firstCard.querySelector('.backstory-preview').classList.contains('expanded'), 'backstory expands on toggle click');
 
   const assignBtn = firstCard.querySelector('[data-act="assign"]');
   const teamBtn = firstCard.querySelector('[data-act="join-team"]');
   const editBtn = firstCard.querySelector('[data-act="edit"]');
   const dupBtn = firstCard.querySelector('[data-act="duplicate"]');
   const exportBtn = firstCard.querySelector('[data-act="export"]');
-  check(assignBtn && teamBtn && editBtn && dupBtn && exportBtn, 'all 5 action buttons present on agent card');
+  const deleteBtn = firstCard.querySelector('[data-act="delete"]');
+  check(assignBtn && teamBtn && editBtn && dupBtn && exportBtn && deleteBtn, 'all 6 action buttons present on agent card');
 
   dupBtn.click();
   check(sent.at(-1)?.type === 'agents.duplicate' && sent.at(-1)?.id === 'agent-1', 'duplicate button dispatches agents.duplicate');
 
   // =========================================================
-  // 4. Agent Constructor Modal (agent-constructor.ts)
+  // 4. Конструктор сотрудника (native dialog)
   // =========================================================
-  openAgentConstructor({
-    catalog: testCatalog,
-    send,
-    onSaved: () => {}
-  });
+  openAgentConstructor({ send, onSave: () => {} });
 
-  const modalOverlay = document.querySelector('.modal-overlay');
-  check(!!modalOverlay, 'agent constructor modal opened');
+  const dialog = document.querySelector('dialog.studio-dialog');
+  check(!!dialog && dialog.open, 'agent constructor dialog opened');
+  check(!!dialog.querySelector('.constructor-grid'), 'constructor has 2-column grid layout');
 
-  const grid = modalOverlay.querySelector('.constructor-grid');
-  check(!!grid, 'constructor has 2-column grid layout');
-
-  const roleChip = modalOverlay.querySelector('.role-chip[data-template="security"]');
+  const roleChip = dialog.querySelector('.role-chip[data-template="security"]');
   check(!!roleChip, 'security role chip present');
   roleChip.click();
 
-  const goalInput = modalOverlay.querySelector('textarea[name="goal"]');
+  const goalInput = dialog.querySelector('textarea[name="goal"]');
   check(goalInput && goalInput.value === ROLE_TEMPLATES.security.goal, 'clicking role chip auto-populates goal');
 
-  const colorSwatch = modalOverlay.querySelector('.palette-swatch[data-hex="#4285f4"]');
+  const colorSwatch = dialog.querySelector('.palette-swatch[data-hex="#35508c"]');
   colorSwatch?.click();
   check(colorSwatch?.classList.contains('on'), 'appearance outfit color swatch selectable');
 
-  const advancedBlock = modalOverlay.querySelector('.advanced-details');
-  check(!!advancedBlock, 'advanced accordion block present');
-  const tempBtn = modalOverlay.querySelector('.btn-seg button[data-value="creative"]');
-  check(!!tempBtn, 'artistic temperature button 0.85 present');
+  check(!!dialog.querySelector('.advanced-details'), 'advanced accordion block present');
+  check(!!dialog.querySelector('.seg[data-name="temperature"] button[data-value="creative"]'), 'creative temperature button present');
 
-  const closeBtn = modalOverlay.querySelector('.modal-close');
-  closeBtn?.click();
-  check(!document.querySelector('.modal-overlay'), 'modal closes cleanly');
+  dialog.querySelector('.modal-close')?.click();
+  check(!document.querySelector('dialog.studio-dialog'), 'constructor dialog closes cleanly');
 
   // =========================================================
-  // 5. Meeting Room (meeting.ts: topologies, presets, steps, TeamRun)
+  // 5. Команда (meeting.ts: запуски, конструктор, топологии, пресеты)
   // =========================================================
-  sidebar.showTab('team');
+  sidebar.show('team');
   check(!sidebarEl.querySelector('.pane.team').hidden, 'team tab opens');
 
-  const meeting = new MeetingPanel(sidebar.teamPane, send);
-  meeting.updateCatalog(testCatalog);
-
-  const topCards = sidebarEl.querySelectorAll('.topology-card');
-  check(topCards.length === 4, '4 topology cards rendered');
-
-  const reviewCard = sidebarEl.querySelector('.topology-card[data-topology="review-loop"]');
-  reviewCard?.click();
-  check(reviewCard?.classList.contains('selected'), 'review-loop topology selected');
-
-  const stepCards = sidebarEl.querySelectorAll('.step-card');
-  check(stepCards.length >= 1, 'step builder initialized with default steps');
-
-  const anchorArea = sidebarEl.querySelector('textarea[data-meeting-anchor]');
-  check(!!anchorArea, 'world anchor textarea exists');
+  const meeting = new MeetingPanel(sidebar.teamPane, send, () => {});
+  meeting.setProjects([PROJECT_PATH]);
 
   const presets = [
     {
       id: 'preset-code-review',
-      name: 'Код-ревью 1.5',
-      description: 'Автор + Ревьюер',
-      topology: 'review-loop',
-      maxIterations: 3,
-      anchor: 'Стандарты TypeScript Strict',
+      name: 'Код-ревью 2.0',
+      description: 'Автор и проверяющий в цикле до одобрения',
+      topology: 'critic-loop',
+      builtin: true,
       steps: [
-        { role: 'coder', agentId: 'agent-2', model: 'gpt-5-codex', kind: 'write', produces: 'code' },
-        { role: 'reviewer', agentId: 'agent-1', model: 'claude-3-7-sonnet', kind: 'review', produces: 'review' }
-      ]
-    }
+        { title: 'Реализация', executor: 'codex', model: 'gpt-5-codex', access: 'write', kind: 'worker', produces: 'ImplementationDiff' },
+        { title: 'Проверка', executor: 'gemini', model: 'gemini-2.5-pro', access: 'read', kind: 'critic', produces: 'ContinuityAndLogicCritique' },
+      ],
+    },
   ];
 
-  const sampleTeamRun = {
+  const runningTeamRun = {
     id: 'run-alpha',
-    title: 'Релиз 1.5',
-    topology: 'review-loop',
-    status: 'running',
-    startedAt: Date.now() - 20000,
-    currentStepIndex: 1,
-    currentIteration: 2,
+    prompt: 'Подготовить модуль net.ts и провести проверку',
+    cwd: PROJECT_PATH,
+    topology: 'critic-loop',
+    anchor: 'Строгая типизация TypeScript',
     maxIterations: 3,
+    iteration: 2,
+    current: 1,
+    status: 'running',
+    createdAt: Date.now() - 20000,
+    checkpoints: [],
     steps: [
       {
-        index: 0,
-        spec: { role: 'coder', model: 'gpt-5-codex', kind: 'write', produces: 'code' },
+        title: 'Реализация',
+        executor: 'codex',
+        model: 'gpt-5-codex',
+        access: 'write',
+        kind: 'worker',
+        produces: 'ImplementationDiff',
         status: 'done',
-        startedAt: Date.now() - 20000,
-        finishedAt: Date.now() - 10000,
-        artifact: { kind: 'code', size: 1024, summary: 'Написан модуль net.ts', verdict: 'APPROVED', content: '// Net module content' }
+        attempts: 1,
       },
       {
-        index: 1,
-        spec: { role: 'reviewer', model: 'claude-3-7-sonnet', kind: 'review', produces: 'review' },
+        title: 'Проверка',
+        executor: 'claude',
+        model: 'claude-sonnet-4-6',
+        access: 'read',
+        kind: 'critic',
+        produces: 'ContinuityAndLogicCritique',
         status: 'running',
-        startedAt: Date.now() - 10000
-      }
-    ]
+        attempts: 1,
+      },
+    ],
+    artifacts: [
+      {
+        kind: 'ImplementationDiff',
+        stepIndex: 0,
+        iteration: 1,
+        content: '// Net module content',
+        verdict: 'APPROVED',
+        size: 1024,
+        at: Date.now() - 10000,
+      },
+    ],
   };
 
-  meeting.setTeams([sampleTeamRun], presets);
-  const presetSelect = sidebarEl.querySelector('[data-preset-select]');
-  check(!!presetSelect, 'presets dropdown rendered');
+  const stoppedTeamRun = {
+    ...runningTeamRun,
+    id: 'run-beta',
+    status: 'stopped',
+    current: 1,
+    steps: [
+      runningTeamRun.steps[0],
+      { ...runningTeamRun.steps[1], status: 'cancelled' },
+    ],
+  };
 
-  const compatMatrix = sidebarEl.querySelector('.compatibility-matrix');
-  check(!!compatMatrix, 'visual compatibility matrix rendered');
+  meeting.setTeams([runningTeamRun, stoppedTeamRun], presets);
 
-  const runCard = sidebarEl.querySelector('.team-run-card');
-  check(!!runCard, 'team run card rendered');
+  const runCards = sidebarEl.querySelectorAll('.team-run-card');
+  check(runCards.length === 2, '2 team run cards rendered');
 
-  const runStepItems = runCard.querySelectorAll('.run-step-item');
-  check(runStepItems.length === 2, 'run stepper renders 2 steps');
+  const firstRunCard = runCards[0];
+  check(firstRunCard.querySelectorAll('.run-step-item').length === 2, 'run stepper renders 2 steps');
+  check(firstRunCard.textContent.includes('Одобрено'), 'artifact verdict APPROVED shown');
 
-  const approvedBadge = runCard.querySelector('.verdict-approved');
-  check(!!approvedBadge && approvedBadge.textContent.includes('APPROVED'), 'artifact verdict APPROVED shown');
-
-  const resumeBtn = runCard.querySelector('[data-act="resume-step"]');
-  check(!!resumeBtn, 'resume step button present');
-
-  const stopBtn = runCard.querySelector('[data-act="stop-team"]');
-  check(!!stopBtn, 'stop team button present');
-  stopBtn?.click();
+  const stopBtn = firstRunCard.querySelector('[data-act="stop-team"]');
+  check(!!stopBtn, 'stop team button present on running run');
+  stopBtn.click();
   check(sent.at(-1)?.type === 'team.stop' && sent.at(-1)?.id === 'run-alpha', 'stop button sends team.stop');
 
+  const resumeBtn = runCards[1].querySelector('[data-act="resume-step"]');
+  check(!!resumeBtn, 'resume step button present on stopped run');
+
+  sidebarEl.querySelector('[data-subview="builder"]')?.click();
+  const topButtons = sidebarEl.querySelectorAll('button.topology-btn[data-topology]');
+  check(topButtons.length === 4, '4 topology buttons rendered');
+
+  sidebarEl.querySelector('button.topology-btn[data-topology="critic-loop"]')?.click();
+  check(
+    sidebarEl.querySelector('button.topology-btn[data-topology="critic-loop"]')?.getAttribute('aria-pressed') === 'true',
+    'critic-loop topology selected',
+  );
+  check(sidebarEl.querySelectorAll('.step-card').length >= 1, 'step builder initialized with default steps');
+  check(!!sidebarEl.querySelector('textarea[data-anchor]'), 'anchor textarea exists');
+  check(!!sidebarEl.querySelector('[data-preset-select]'), 'presets dropdown rendered');
+
   // =========================================================
-  // 6. MCP Dropdown Menu & Context Budget Gauge (mcp-menu.ts)
+  // 6. Меню инструментов MCP и индикатор контекста (mcp-menu.ts)
   // =========================================================
-  const mcpSlot = document.querySelector('#mcp-slot');
-  const mcpMenu = new McpMenuComponent(mcpSlot, send);
+  const appBar = document.querySelector('.app-bar');
+  const mcpMenu = new McpMenuComponent(appBar, send);
 
   const mcpStatuses = [
-    { id: 'github', name: 'GitHub', state: 'active', version: '1.2.0' },
-    { id: 'jira', name: 'Jira', state: 'missing' },
-    { id: 'postgres', name: 'PostgreSQL', state: 'installing' },
-    { id: 'docker', name: 'Docker', state: 'failed', error: 'daemon not found' }
+    { id: 'markitdown', state: 'active', enabled: true, version: '1.2.0' },
+    { id: 'context-budget', state: 'missing', enabled: true },
+    { id: 'strategic-compact', state: 'installing', enabled: true },
+    { id: 'agentic-shield', state: 'failed', enabled: false, message: 'runtime unavailable' },
   ];
   store.setMcp(mcpStatuses);
+  mcpMenu.open();
 
-  const dots = mcpSlot.querySelectorAll('.mcp-dot');
+  const dots = appBar.querySelectorAll('.mcp-dot');
   check(dots.length >= 4, 'MCP status dots present');
+  check(
+    !!appBar.querySelector('.mcp-dot.active')
+      && !!appBar.querySelector('.mcp-dot.missing')
+      && !!appBar.querySelector('.mcp-dot.installing')
+      && !!appBar.querySelector('.mcp-dot.failed'),
+    'all 4 MCP statuses mapped correctly',
+  );
 
-  const activeDot = mcpSlot.querySelector('.mcp-dot.active');
-  const missingDot = mcpSlot.querySelector('.mcp-dot.missing');
-  const installingDot = mcpSlot.querySelector('.mcp-dot.installing');
-  const failedDot = mcpSlot.querySelector('.mcp-dot.failed');
-  check(activeDot && missingDot && installingDot && failedDot, 'all 4 MCP statuses mapped correctly');
-
-  const installBtn = mcpSlot.querySelector('[data-install="jira"]');
-  check(!!installBtn, '1-click install button rendered for missing MCP');
-  installBtn?.click();
-  check(sent.at(-1)?.type === 'mcp.install' && sent.at(-1)?.id === 'jira', 'install button dispatches mcp.install');
+  const installBtn = appBar.querySelector('[data-install="context-budget"]');
+  check(!!installBtn, 'install button rendered for missing MCP');
+  installBtn.click();
+  check(sent.at(-1)?.type === 'mcp.install' && sent.at(-1)?.id === 'context-budget', 'install button dispatches mcp.install');
+  mcpMenu.close(false);
 
   const gaugeHtml = renderContextBudgetGauge(300000, 400000);
   const tempGauge = document.createElement('div');
@@ -400,53 +478,70 @@ try {
   check(bar && bar.getAttribute('data-pct') === '75', 'gauge calculates 75% load accurately');
 
   // =========================================================
-  // 7. Settings Panel (settings.ts: 5 sections, doctor, backup)
+  // 7. Настройки (settings.ts: 7 разделов, Doctor, резервная копия)
   // =========================================================
-  sidebar.showTab('settings');
-  check(!sidebarEl.querySelector('.pane.settings').hidden, 'settings tab opens');
+  sidebar.show('settings');
+  check(!sidebar.settingsPane.hidden, 'settings drawer opens');
 
-  const settingsPanel = new SettingsPanel(sidebar.settingsPane, send);
+  const settingsPanel = new SettingsPanel(sidebar.settingsPane, send, sidebar.dnsPane);
 
-  const sectionTabs = sidebarEl.querySelectorAll('.settings-nav button');
-  check(sectionTabs.length === 5, 'settings has 5 sections');
+  const sectionTabs = sidebar.settingsPane.querySelectorAll('.settings-nav button');
+  check(sectionTabs.length === 7, 'settings has 7 sections');
+
+  store.setSettings(
+    store.settings,
+    EXECUTOR_IDS.map((executor) => ({ executor, available: true, version: '2.0.0', auth: 'authenticated' })),
+    mcpStatuses,
+  );
 
   settingsPanel.showSection('security');
 
   const doctorChecks = [
     { id: 'cli-claude', title: 'Claude CLI', status: 'ok', detail: 'Готов к работе' },
-    { id: 'git-repo', title: 'Git репозиторий', status: 'warn', detail: 'Есть незакоммиченные файлы' },
-    { id: 'mcp-config', title: 'Конфигурация MCP', status: 'fail', detail: 'Не найден mcp-config.json', fix: true }
+    { id: 'git-repo', title: 'Git репозиторий', status: 'warn', detail: 'Есть незафиксированные изменения' },
+    { id: 'mcp-config', title: 'Конфигурация MCP', status: 'fail', detail: 'Не найден mcp-config.json', fix: 'fix-mcp-config' },
   ];
   store.setDoctorChecks(doctorChecks);
 
-  const docRows = sidebarEl.querySelectorAll('.doctor-list .doctor-item');
+  const docRows = sidebar.settingsPane.querySelectorAll('.doctor-list .doctor-item');
   check(docRows.length === 3, 'doctor checks list rendered 3 checks');
 
-  const fixBtn = sidebarEl.querySelector('[data-doctor-fix="mcp-config"]');
+  const fixBtn = sidebar.settingsPane.querySelector('[data-doctor-fix="fix-mcp-config"]');
   check(!!fixBtn, 'automatic fix button present for fixable check');
-  fixBtn?.click();
-  check(sent.at(-1)?.type === 'doctor.fix' && sent.at(-1)?.id === 'mcp-config', 'fix button sends doctor.fix');
+  fixBtn.click();
+  check(sent.at(-1)?.type === 'doctor.fix' && sent.at(-1)?.id === 'fix-mcp-config', 'fix button sends doctor.fix');
 
-  const exportBackupBtn = sidebarEl.querySelector('[data-act="export-backup"]');
+  const exportBackupBtn = sidebar.settingsPane.querySelector('[data-act="export-backup"]');
   check(!!exportBackupBtn, 'export backup button present');
-  exportBackupBtn?.click();
+  exportBackupBtn.click();
   check(sent.at(-1)?.type === 'backup.export', 'export backup sends backup.export');
 
+  sidebar.closeDrawers();
+
   // =========================================================
-  // 8. Residents simulation (residents.ts & layout.ts)
+  // 8. Офис, кампус и симуляция жителей (office.ts, residents.ts)
   // =========================================================
+  const officeWorld = new Container({ sortableChildren: true });
+  const officeScene = buildScene(officeWorld);
+  const campus = buildCampus(officeWorld);
+  const office = new Office(officeWorld, officeScene, campus);
+  office.setTheme(false);
+  office.setTheme(true);
+  office.update(0.1);
+  check(office.residents.life.people.length === 3, 'office initializes three permanent residents');
+  office.destroy();
+
   const residents = new OfficeResidents(new Container(), () => 0.4);
   const positions = new Set();
   for (let i = 0; i < 1800; i++) {
     residents.update(0.1, [{ x: 5, y: 5 }]);
     for (const r of residents.life.people) {
       check(Number.isFinite(r.x) && r.x >= 0 && r.x < 24 && r.y >= 0 && r.y < 18, 'residents stay inside office');
-      check(walkable(Math.round(r.x), Math.round(r.y)) && r.path.every(p => walkable(p.x, p.y)), 'routes avoid office furniture');
+      check(walkable(Math.round(r.x), Math.round(r.y)) && r.path.every((p) => walkable(p.x, p.y)), 'routes avoid office furniture');
       positions.add(r.id + ':' + Math.round(r.x) + ',' + Math.round(r.y));
     }
   }
   check(positions.size > 50, 'all three residents keep moving through multiple activities');
-  check(residents.life.people.length === 3, 'three permanent residents without sessions');
 
   const poses = new OfficeResidents(new Container());
   for (const r of poses.life.people) {
@@ -460,23 +555,26 @@ try {
   check(true, 'every resident action renders without an exception');
 
   // =========================================================
-  // 9. Light & Dark Themes and Zero Horizontal Overflow
+  // 9. Светлая и тёмная темы, отсутствие горизонтального переполнения
   // =========================================================
-  const panes = ['office', 'tasks', 'team', 'dns', 'settings', 'updates'];
+  const workspaceTabs = ['office', 'tasks', 'team'];
   for (const t of ['dark', 'light']) {
     document.documentElement.setAttribute('data-theme', t);
-    for (const p of panes) {
-      sidebar.showTab(p);
+    for (const p of workspaceTabs) {
+      sidebar.show(p);
       const activePane = sidebarEl.querySelector(`.pane.${p}`);
       if (activePane) {
         check(activePane.scrollWidth <= activePane.clientWidth + 1, `pane ${p} has no horizontal scroll in ${t} theme`);
       }
     }
+    sidebar.show('settings');
+    check(sidebar.settingsPane.scrollWidth <= sidebar.settingsPane.clientWidth + 1, `drawer settings has no horizontal scroll in ${t} theme`);
+    sidebar.closeDrawers();
   }
 
   document.querySelector('#checks').textContent = 'PASS: ' + [...new Set(checks)].join('; ');
 } catch (e) {
-  document.querySelector('#checks').textContent = 'FAIL: ' + e.stack;
+  document.querySelector('#checks').textContent = 'FAIL: ' + (e instanceof Error ? e.stack || e.message : String(e));
 }
 </script>
 </body>

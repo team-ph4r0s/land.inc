@@ -1,19 +1,22 @@
 <!doctype html>
 <html lang="ru" data-theme="dark">
 <head>
-  <meta charset="utf-8">
-  <title>Office 1.5 Responsive & Theme Test Bench</title>
-  <link rel="stylesheet" href="/src/style.css">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="darkreader-lock" />
+  <meta name="color-scheme" content="light dark" />
+  <title>land.inc 2.0 — Стенд адаптивности и тем</title>
+  <link rel="stylesheet" href="../src/style.css" />
 </head>
 <body>
   <header class="test-header">
     <div class="test-controls">
-      <h2>Office 1.5 Responsive Test Bench</h2>
+      <h2>Стенд адаптивности и тем</h2>
       <button type="button" class="btn small" data-act="theme-toggle" id="theme-btn">Тема: Тёмная</button>
       <button type="button" class="btn small" data-w="360">360px</button>
-      <button type="button" class="btn small primary" data-w="390">390px (iPhone)</button>
+      <button type="button" class="btn small primary" data-w="390">390px</button>
       <button type="button" class="btn small" data-w="480">480px</button>
-      <button type="button" class="btn small" data-w="768">768px (Tablet)</button>
+      <button type="button" class="btn small" data-w="768">768px</button>
       <button type="button" class="btn small" data-w="auto">100%</button>
       <button type="button" class="btn small" data-act="run-overflow-tests" id="run-audit-btn">Запустить аудит вёрстки</button>
     </div>
@@ -22,7 +25,7 @@
 
   <main class="test-layout">
     <div id="results-box" hidden>
-      <h3>Результаты аудита переполнения (Zero Horizontal Overflow)</h3>
+      <h3>Результаты аудита переполнения</h3>
       <table class="test-table" id="results-table">
         <thead>
           <tr>
@@ -38,145 +41,230 @@
     </div>
 
     <div id="frame-wrapper" class="device-viewport-frame device-width-390 device-height-tall">
-      <div class="top-bar">
-        <span class="logo">land.inc 1.5</span>
-        <div id="mcp-host"></div>
-        <div class="status-summary">
-          <span class="badge ok">online</span>
+      <header class="app-bar">
+        <div class="brand">
+          <strong>land<span>.inc</span></strong>
         </div>
-      </div>
-      <aside id="sidebar"></aside>
+        <div class="bar-actions">
+          <button type="button" class="version-pill" id="office-version" aria-label="Обновления">2.0.0</button>
+        </div>
+      </header>
+      <div id="connection-banner" class="connection-banner" hidden aria-live="polite"></div>
+      <div id="webgl-fallback" class="webgl-fallback" hidden></div>
+      <aside id="sidebar" aria-label="Панель управления"></aside>
     </div>
   </main>
 
 <script type="module">
-import { TaskBoardPanel } from '/src/board.ts';
-import { Sidebar } from '/src/ui.ts';
-import { MeetingPanel } from '/src/meeting.ts';
-import { SettingsPanel } from '/src/settings.ts';
-import { McpMenuComponent } from '/src/mcp-menu.ts';
-import { store, BUILTIN_MODELS, BUILTIN_PRESETS } from '/src/store.ts';
+import { EXECUTOR_IDS } from '@land/protocol';
+import { TaskBoardPanel } from '../src/board.ts';
+import { Sidebar } from '../src/ui.ts';
+import { MeetingPanel } from '../src/meeting.ts';
+import { SettingsPanel } from '../src/settings.ts';
+import { McpMenuComponent } from '../src/mcp-menu.ts';
+import { store } from '../src/store.ts';
+
+const PROJECT_PATH = 'demo/atlas-web';
 
 const send = (m) => {
-  console.log('[Test WS Send]', m);
+  console.log('[test-send]', m);
   return true;
 };
 
-// Initialize Store with complete 1.5 Mock Data
+// Initialize store with complete v2.0 synthetic fixtures across all 5 executors
 const catalog = {
-  updatedAt: Date.now(),
+  scannedAt: Date.now(),
+  notes: {},
   models: [
-    { id: 'claude-3-7-sonnet', name: 'Claude 3.7 Sonnet', provider: 'claude', description: 'Гибридное мышление', contextTokens: 200000, maxOutputTokens: 64000, efforts: ['low', 'medium', 'high'] },
-    { id: 'claude-3-5-haiku', name: 'Claude 3.5 Haiku', provider: 'claude', description: 'Быстрый агент', contextTokens: 200000 },
-    { id: 'gpt-5-codex', name: 'GPT-5 Codex', provider: 'codex', description: 'Инженерная модель', contextTokens: 256000, efforts: ['low', 'high', 'xhigh'] },
-    { id: 'gemini-2.5-pro', name: 'Gemini 2.5 Pro', provider: 'antigravity', description: 'Глубокий анализ', contextTokens: 1000000 }
+    { id: 'claude-sonnet-4-6', label: 'Claude Sonnet 4.6', executor: 'claude', origin: 'builtin', efforts: ['low', 'medium', 'high'], defaultEffort: 'medium' },
+    { id: 'claude-haiku-4-5', label: 'Claude Haiku 4.5', executor: 'claude', origin: 'builtin', badges: ['fast'] },
+    { id: 'gpt-5-codex', label: 'GPT-5 Codex', executor: 'codex', origin: 'builtin', efforts: ['low', 'high', 'xhigh'], defaultEffort: 'high' },
+    { id: 'agy-pro', label: 'Antigravity Pro', executor: 'antigravity', origin: 'cli' },
+    { id: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro', executor: 'gemini', origin: 'builtin', efforts: ['low', 'high'] },
+    { id: 'qwen2.5-coder:32b', label: 'Qwen 2.5 Coder 32B', executor: 'ollama', origin: 'cli' },
   ],
-  aliases: { 'default': 'claude-3-7-sonnet' }
 };
 store.setCatalog(catalog);
 
 const agents = [
   {
     id: 'agent-claude',
-    name: 'Архитектор Клод',
+    name: 'Архитектор Анна',
     role: 'architect',
-    goal: 'Проектировать архитектуру монорепозитория land.inc 1.5',
-    backstory: 'Системный эксперт. Специализируется на протоколах, масштабируемости, строгой типизации TypeScript и отказоустойчивых конвейерах.',
+    goal: 'Проектировать архитектуру проекта demo/atlas-web',
+    backstory: 'Системный инженер. Специализируется на строгих контрактах TypeScript и модульной архитектуре.',
+    expectedOutputFormat: 'Спецификация со схемами Mermaid и интерфейсами TypeScript.',
     executor: 'claude',
-    model: 'claude-3-7-sonnet',
-    reasoningEffort: 'high',
-    access: 'full',
-    appearance: { outfit: '#d97757', accessory: 'glasses' },
-    mcpServers: ['github', 'filesystem'],
-    advanced: { temperature: 'strict', contextBudget: { maxInputChars: 400000, maxOutputChars: 64000, overflow: 'compact' }, retries: 2, timeoutMs: 900000, allowedPaths: ['src/**'], ignoredPaths: ['node_modules/**'], cliFlags: [] },
+    model: 'claude-sonnet-4-6',
+    effort: 'high',
+    access: 'write',
+    appearance: { outfit: '#a34e2c', accessory: 'glasses' },
+    mcp: ['markitdown', 'context-budget'],
+    advanced: {
+      temperature: 'strict',
+      contextBudget: { maxInputChars: 400000, maxOutputChars: 64000, overflow: 'compact' },
+      retries: 2,
+      timeoutMs: 900000,
+      allowedPaths: ['src/**'],
+      ignoredPaths: ['node_modules/**'],
+      cliFlags: [],
+    },
     createdAt: Date.now() - 50000,
-    updatedAt: Date.now()
+    updatedAt: Date.now(),
   },
   {
     id: 'agent-codex',
-    name: 'Кодекс Разработчик',
+    name: 'Разработчик Игорь',
     role: 'coder',
-    goal: 'Реализовать чистые компоненты UI без inline-стилей',
-    backstory: 'Фанат строгого CSS и семантического HTML. Ненавидит style="..." и всегда использует CSS-переменные.',
+    goal: 'Поддерживать чистые компоненты интерфейса без inline-стилей',
+    backstory: 'Придерживается семантического HTML и CSS-переменных.',
+    expectedOutputFormat: 'Готовые файлы с кодом и проверками.',
     executor: 'codex',
     model: 'gpt-5-codex',
-    reasoningEffort: 'xhigh',
-    access: 'full',
-    appearance: { outfit: '#10a37f', accessory: 'cap' },
-    mcpServers: ['git'],
-    advanced: { temperature: 'balanced', contextBudget: { maxInputChars: 250000, maxOutputChars: 32000, overflow: 'trim' }, retries: 1, timeoutMs: 300000, allowedPaths: [], ignoredPaths: [], cliFlags: [] },
+    effort: 'xhigh',
+    access: 'write',
+    appearance: { outfit: '#1d6346', accessory: 'cap' },
+    mcp: ['context-budget'],
+    advanced: {
+      temperature: 'balanced',
+      contextBudget: { maxInputChars: 250000, maxOutputChars: 32000, overflow: 'trim' },
+      retries: 1,
+      timeoutMs: 300000,
+      allowedPaths: [],
+      ignoredPaths: [],
+      cliFlags: [],
+    },
     createdAt: Date.now() - 30000,
-    updatedAt: Date.now()
+    updatedAt: Date.now(),
   },
   {
-    id: 'agent-gemini',
-    name: 'Антигравити Аналитик',
-    role: 'reviewer',
-    goal: 'Верифицировать качество кода и соответствие ТЗ',
-    backstory: 'Внимательный ревьюер с огромным контекстом.',
-    executor: 'antigravity',
-    model: 'gemini-2.5-pro',
+    id: 'agent-ollama',
+    name: 'Ревьюер Олег',
+    role: 'critic',
+    goal: 'Проверять качество изменений и отсутствие регрессий',
+    backstory: 'Работает на локальной модели для быстрой первичной проверки.',
+    expectedOutputFormat: 'Список замечаний с вердиктом APPROVED или NEEDS_REVISION.',
+    executor: 'ollama',
+    model: 'qwen2.5-coder:32b',
     access: 'read',
-    appearance: { outfit: '#4285f4', accessory: 'badge' },
-    mcpServers: ['github'],
-    advanced: { temperature: 'balanced', contextBudget: { maxInputChars: 1000000, maxOutputChars: 64000, overflow: 'file' }, retries: 0, timeoutMs: null, allowedPaths: [], ignoredPaths: [], cliFlags: [] },
+    appearance: { outfit: '#35508c', accessory: 'badge' },
+    mcp: ['agentic-shield'],
+    advanced: {
+      temperature: 'balanced',
+      contextBudget: { maxInputChars: 200000, maxOutputChars: 32000, overflow: 'file' },
+      retries: 0,
+      timeoutMs: null,
+      allowedPaths: [],
+      ignoredPaths: [],
+      cliFlags: [],
+    },
     createdAt: Date.now() - 10000,
-    updatedAt: Date.now()
-  }
+    updatedAt: Date.now(),
+  },
 ];
 store.setAgents(agents);
 
 const mcpList = [
-  { id: 'github', name: 'GitHub Integration', state: 'active', version: '1.4.2' },
-  { id: 'filesystem', name: 'Local FS Access', state: 'active', version: '2.0.0' },
-  { id: 'postgres', name: 'PostgreSQL DB', state: 'installing' },
-  { id: 'jira', name: 'Atlassian Jira', state: 'missing' },
-  { id: 'docker', name: 'Docker Engine', state: 'failed', error: 'daemon not running' }
+  { id: 'markitdown', state: 'active', enabled: true, version: '1.4.2' },
+  { id: 'context-budget', state: 'active', enabled: true, version: '2.0.0' },
+  { id: 'strategic-compact', state: 'installing', enabled: true },
+  { id: 'agentic-shield', state: 'missing', enabled: false },
 ];
 store.setMcp(mcpList);
 
+const providers = EXECUTOR_IDS.map((executor) => ({
+  executor,
+  available: true,
+  version: '2.0.0',
+  auth: executor === 'ollama' ? 'unknown' : 'authenticated',
+}));
+store.setSettings(store.settings, providers, mcpList);
+
+const demoPresets = [
+  {
+    id: 'preset-review',
+    name: 'Разработка и ревью',
+    description: 'Исполнитель реализует изменения, проверяющий оценивает результат',
+    topology: 'critic-loop',
+    builtin: true,
+    steps: [
+      { title: 'Реализация', executor: 'codex', model: 'gpt-5-codex', access: 'write', kind: 'worker', produces: 'ImplementationDiff' },
+      { title: 'Проверка', executor: 'gemini', model: 'gemini-2.5-pro', access: 'read', kind: 'critic', produces: 'ContinuityAndLogicCritique' },
+    ],
+  },
+  {
+    id: 'preset-council',
+    name: 'Консилиум',
+    description: 'Независимая оценка решения несколькими провайдерами',
+    topology: 'council',
+    builtin: true,
+    steps: [
+      { title: 'Мнение Claude', executor: 'claude', model: 'claude-sonnet-4-6', access: 'read', kind: 'worker', produces: 'ArchitectureSpec' },
+      { title: 'Мнение Ollama', executor: 'ollama', model: 'qwen2.5-coder:32b', access: 'read', kind: 'worker', produces: 'VerificationReport' },
+      { title: 'Синтез', executor: 'antigravity', model: 'agy-pro', access: 'read', kind: 'synthesizer', produces: 'Synthesis' },
+    ],
+  },
+];
+
 const teamRuns = [
   {
-    id: 'teamrun-rel-15',
-    title: 'Релиз land.inc 1.5',
-    topology: 'review-loop',
-    status: 'running',
-    startedAt: Date.now() - 60000,
-    currentStepIndex: 1,
-    currentIteration: 2,
+    id: 'teamrun-demo-20',
+    prompt: 'Подготовить обновление интерфейса demo/atlas-web',
+    cwd: PROJECT_PATH,
+    topology: 'critic-loop',
+    anchor: 'Без inline-стилей, единые CSS-переменные',
     maxIterations: 3,
+    iteration: 2,
+    current: 1,
+    status: 'running',
+    createdAt: Date.now() - 60000,
+    checkpoints: [],
     steps: [
       {
-        index: 0,
-        spec: { role: 'coder', agentId: 'agent-codex', model: 'gpt-5-codex', kind: 'write', produces: 'code' },
+        title: 'Реализация',
+        agentId: 'agent-codex',
+        executor: 'codex',
+        model: 'gpt-5-codex',
+        access: 'write',
+        kind: 'worker',
+        produces: 'ImplementationDiff',
         status: 'done',
-        startedAt: Date.now() - 60000,
-        finishedAt: Date.now() - 25000,
-        artifact: {
-          kind: 'code',
-          size: 4096,
-          summary: 'Готовы модули ui-kit.ts, mcp-menu.ts, settings.ts, meeting.ts',
-          verdict: 'APPROVED',
-          content: 'export * from "./ui-kit";\nexport * from "./mcp-menu";'
-        }
+        attempts: 1,
       },
       {
-        index: 1,
-        spec: { role: 'reviewer', agentId: 'agent-gemini', model: 'gemini-2.5-pro', kind: 'review', produces: 'review' },
+        title: 'Проверка',
+        agentId: 'agent-ollama',
+        executor: 'ollama',
+        model: 'qwen2.5-coder:32b',
+        access: 'read',
+        kind: 'critic',
+        produces: 'ContinuityAndLogicCritique',
         status: 'running',
-        startedAt: Date.now() - 25000
-      }
-    ]
-  }
+        attempts: 1,
+      },
+    ],
+    artifacts: [
+      {
+        kind: 'ImplementationDiff',
+        stepIndex: 0,
+        iteration: 1,
+        size: 4096,
+        verdict: 'APPROVED',
+        content: 'export const ready = true;',
+        at: Date.now() - 25000,
+      },
+    ],
+  },
 ];
-store.setTeams(teamRuns, BUILTIN_PRESETS);
+store.setTeams(teamRuns, demoPresets);
 
 const doctorChecks = [
-  { id: 'cli-claude', title: 'Claude CLI', status: 'ok', detail: 'Claude Code 1.5.0 найден и активен' },
-  { id: 'cli-codex', title: 'Codex CLI', status: 'ok', detail: 'Codex CLI 1.5.0 готов к запуску' },
-  { id: 'cli-antigravity', title: 'Antigravity CLI', status: 'ok', detail: 'Antigravity CLI 2.0 обнаружен' },
-  { id: 'mcp-jira', title: 'MCP Jira', status: 'warn', detail: 'Плагин отсутствует в конфигурации', fix: true },
-  { id: 'mcp-docker', title: 'MCP Docker', status: 'fail', detail: 'Не удалось подключиться к Docker сокету' }
+  { id: 'cli-claude', title: 'Claude CLI', status: 'ok', detail: 'Найден и готов к работе' },
+  { id: 'cli-codex', title: 'Codex CLI', status: 'ok', detail: 'Готов к запуску' },
+  { id: 'cli-antigravity', title: 'Antigravity CLI', status: 'ok', detail: 'Обнаружен в системе' },
+  { id: 'cli-gemini', title: 'Gemini CLI', status: 'ok', detail: 'Обнаружен в системе' },
+  { id: 'cli-ollama', title: 'Ollama', status: 'ok', detail: 'Локальный сервер доступен' },
+  { id: 'mcp-shield', title: 'MCP Agentic Shield', status: 'warn', detail: 'Не активирован в профиле', fix: 'enable-shield' },
 ];
 store.setDoctorChecks(doctorChecks);
 
@@ -184,43 +272,68 @@ store.setDoctorChecks(doctorChecks);
 const sidebarEl = document.querySelector('#sidebar');
 const sidebar = new Sidebar(sidebarEl, () => {}, send);
 
-// Mount MCP Menu in Top Bar
-const mcpHost = document.querySelector('#mcp-host');
-const mcpMenu = new McpMenuComponent(mcpHost, send);
+const appBar = document.querySelector('.app-bar');
+new McpMenuComponent(appBar, send);
 
-// Mount Meeting Panel
-const meetingPanel = new MeetingPanel(sidebar.teamPane, send);
-meetingPanel.updateCatalog(catalog);
-meetingPanel.setTeams(teamRuns, BUILTIN_PRESETS);
+const meetingPanel = new MeetingPanel(sidebar.teamPane, send, () => {});
+meetingPanel.setProjects([PROJECT_PATH]);
+meetingPanel.setTeams(teamRuns, demoPresets);
 
-// Mount Settings Panel
-const settingsPanel = new SettingsPanel(sidebar.settingsPane, send);
+new SettingsPanel(sidebar.settingsPane, send, sidebar.dnsPane);
 
-// Mount Tasks Panel
 const boardPanel = new TaskBoardPanel(sidebar.tasksPane, send, () => {});
 const boardConfig = {
-  projects: ['C:/dev/land.inc'],
+  projects: [PROJECT_PATH],
   outsideGit: [],
-  executors: {
-    claude: { available: true, models: catalog.models.filter(m => m.provider === 'claude') },
-    codex: { available: true, models: catalog.models.filter(m => m.provider === 'codex') },
-    antigravity: { available: true, models: catalog.models.filter(m => m.provider === 'antigravity') }
-  }
+  executors: Object.fromEntries(
+    EXECUTOR_IDS.map((ex) => [
+      ex,
+      {
+        available: true,
+        models: catalog.models.filter((m) => m.executor === ex).map((m) => ({
+          id: m.id,
+          label: m.label,
+          efforts: m.efforts,
+          defaultEffort: m.defaultEffort,
+        })),
+      },
+    ]),
+  ),
 };
 const conversations = [
-  { id: 'c1', prompt: 'Проверить отсутствие inline-стилей', result: 'Проверено 100% файлов: везде классы и переменные!', cwd: 'C:/dev/land.inc', executor: 'codex', model: 'gpt-5-codex', access: 'full', status: 'done', createdAt: Date.now() - 100000, agentId: 'c1-agent', pinned: true },
-  { id: 'c2', prompt: 'Собрать проект и пройти тайпчек', result: 'tsc -p apps/daemon && tsc -p apps/office прошли успешно без ошибок.', cwd: 'C:/dev/land.inc', executor: 'claude', model: 'claude-3-7-sonnet', access: 'full', status: 'done', createdAt: Date.now() - 50000, agentId: 'c2-agent' }
+  {
+    id: 'c1',
+    prompt: 'Проверить отсутствие inline-стилей',
+    result: 'Проверка завершена: используются классы и CSS-переменные.',
+    cwd: PROJECT_PATH,
+    executor: 'codex',
+    model: 'gpt-5-codex',
+    access: 'write',
+    status: 'done',
+    createdAt: Date.now() - 100000,
+    agentId: 'c1-agent',
+  },
+  {
+    id: 'c2',
+    prompt: 'Собрать проект и проверить типы',
+    result: 'Проверка типов прошла без ошибок.',
+    cwd: PROJECT_PATH,
+    executor: 'claude',
+    model: 'claude-sonnet-4-6',
+    access: 'read',
+    status: 'done',
+    createdAt: Date.now() - 50000,
+    agentId: 'c2-agent',
+  },
 ];
 boardPanel.setBoard(boardConfig, conversations);
-
-// Render Employees
-sidebar.renderAgents(new Map(), new Map());
+sidebar.render(new Map(), new Map());
 
 // Viewport width switcher
 const frameWrapper = document.querySelector('#frame-wrapper');
 document.querySelectorAll('[data-w]').forEach((btn) => {
   btn.addEventListener('click', () => {
-    document.querySelectorAll('[data-w]').forEach(b => b.classList.remove('primary'));
+    document.querySelectorAll('[data-w]').forEach((b) => b.classList.remove('primary'));
     btn.classList.add('primary');
     const w = btn.dataset.w;
     frameWrapper.className = 'device-viewport-frame device-height-tall ' + (w === 'auto' ? 'device-width-auto' : `device-width-${w}`);
@@ -249,7 +362,7 @@ async function runOverflowAudit() {
 
   const widths = [360, 390, 768];
   const themes = ['dark', 'light'];
-  const tabs = ['office', 'tasks', 'team', 'dns', 'settings', 'updates'];
+  const tabs = ['office', 'tasks', 'team', 'settings', 'updates'];
 
   let totalChecks = 0;
   let passedChecks = 0;
@@ -260,20 +373,23 @@ async function runOverflowAudit() {
 
     for (const width of widths) {
       frameWrapper.className = `device-viewport-frame device-height-tall device-width-${width}`;
-      // Allow browser reflow
-      await new Promise(r => setTimeout(r, 60));
+      await new Promise((r) => setTimeout(r, 60));
 
       for (const tab of tabs) {
-        sidebar.showTab(tab);
-        await new Promise(r => setTimeout(r, 30));
+        sidebar.show(tab);
+        await new Promise((r) => setTimeout(r, 30));
 
-        const pane = sidebarEl.querySelector(`.pane.${tab}`);
+        const pane = tab === 'settings'
+          ? sidebar.settingsPane
+          : tab === 'updates'
+            ? sidebar.updatesPane
+            : sidebarEl.querySelector(`.pane.${tab}`);
         if (!pane) continue;
 
         totalChecks++;
         const sWidth = pane.scrollWidth;
         const cWidth = pane.clientWidth;
-        const isOk = sWidth <= cWidth + 1; // 1px subpixel tolerance
+        const isOk = sWidth <= cWidth + 1;
         if (isOk) passedChecks++;
 
         const tr = document.createElement('tr');
@@ -293,22 +409,20 @@ async function runOverflowAudit() {
     }
   }
 
-  // Restore 390px dark default
+  sidebar.closeDrawers();
   frameWrapper.className = 'device-viewport-frame device-height-tall device-width-390';
   document.documentElement.setAttribute('data-theme', 'dark');
   themeBtn.textContent = 'Тема: Тёмная';
-  sidebar.showTab('office');
+  sidebar.show('office');
 
   const allPassed = passedChecks === totalChecks;
   auditStatus.textContent = allPassed
-    ? `Аудит завершён: ВСЕ ${totalChecks} проверок успешно пройдены! 0 переполнений.`
+    ? `Аудит завершён: все ${totalChecks} проверок пройдены без переполнений.`
     : `Аудит выявил ошибки: ${totalChecks - passedChecks} из ${totalChecks} не прошли.`;
   auditStatus.className = allPassed ? 'badge ok' : 'badge bad';
 }
 
 runAuditBtn.addEventListener('click', runOverflowAudit);
-
-// Auto-run audit on page load
 setTimeout(runOverflowAudit, 150);
 </script>
 </body>

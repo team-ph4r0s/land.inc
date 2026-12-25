@@ -53,5 +53,5 @@ test('message formatting preserves long code and escapes agent HTML', () => {
   assert.ok(html.includes('<strong>Ответ</strong>'));
   assert.ok(html.includes('&lt;img'));
   assert.ok(!html.includes('<img'));
-  assert.ok(html.endsWith('КОНЕЦ'));
+  assert.ok(html.includes('КОНЕЦ</p></div>'));
 });

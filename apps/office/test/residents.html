@@ -1,13 +1,133 @@
-<!doctype html><html lang="ru"><meta charset="utf-8"><title>Жители офиса — просмотр анимаций</title>
-<style>body{margin:0;background:#eeede7;color:#25352e;font:15px system-ui}header{padding:18px}button{padding:10px;margin:5px;font:inherit}canvas{display:block}</style>
-<header><strong>Макс, Расул и Ваня · без ИИ</strong><p>Просмотр внешности и реквизита в крупном масштабе.</p><button data-mode="normal">Самокат, рожицы, гантеля</button><button data-mode="fun">Неловкость и реакции</button><button data-mode="hello">Приветствие</button></header>
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="darkreader-lock" />
+  <meta name="color-scheme" content="light dark" />
+  <title>land.inc 2.0 — Просмотр анимаций жителей</title>
+  <link rel="stylesheet" href="../src/style.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="app-bar">
+      <div class="brand">
+        <strong>land<span>.inc</span></strong>
+      </div>
+      <div class="bar-actions">
+        <button type="button" class="btn small" id="theme-toggle">Тема</button>
+      </div>
+    </header>
+    <div id="connection-banner" class="connection-banner" hidden aria-live="polite"></div>
+
+    <div class="test-header">
+      <div>
+        <h2>Макс, Расул и Ваня</h2>
+        <p class="note">Просмотр поз, реквизита и поведения жителей на сцене без подключения к демону.</p>
+      </div>
+      <div class="test-controls">
+        <button type="button" class="btn small primary" data-mode="normal">Самокат, рожицы, гантеля</button>
+        <button type="button" class="btn small" data-mode="fun">Реакции и юмор</button>
+        <button type="button" class="btn small" data-mode="hello">Приветствие</button>
+      </div>
+    </div>
+
+    <main class="test-sandbox">
+      <div class="scene-frame">
+        <div id="stage"></div>
+        <div id="webgl-fallback" class="webgl-fallback" hidden></div>
+      </div>
+      <aside id="sidebar" hidden aria-label="Панель управления"></aside>
+    </main>
+  </div>
+
 <script type="module">
 import { Application, Container } from 'pixi.js';
-import { OfficeResidents } from '/src/residents.ts';
-const app=new Application();await app.init({width:1000,height:430,background:'#eeede7',antialias:true,resolution:devicePixelRatio,autoDensity:true});document.body.append(app.canvas);
-const world=new Container({sortableChildren:true});world.scale.set(2);world.position.set(220,230);app.stage.addChild(world);
-const residents=new OfficeResidents(world);residents.setZoom(2);
-const poses={normal:['scooter','faces','dumbbell'],fun:['laugh','stumble','flex'],hello:['wave','wave','wave']};
-let mode='normal';document.querySelectorAll('button').forEach(b=>b.onclick=()=>{mode=b.dataset.mode;residents.life.people.forEach(r=>r.age=0);});
-app.ticker.add(t=>{residents.life.people.forEach((r,i)=>Object.assign(r,{x:i*2,y:-i*2,action:poses[mode][i],text:['Макс: лысый самокатчик','Расул: шутник и растяпа','Ваня: очки и карманная гантеля'][i],remaining:999,path:[],age:r.age+t.deltaMS/1000}));residents.update(0,[]);});
-</script></html>
+import { buildScene } from '../src/scene.ts';
+import { buildCampus } from '../src/campus.ts';
+import { Office } from '../src/office.ts';
+
+const stage = document.getElementById('stage');
+const fallback = document.getElementById('webgl-fallback');
+const themeToggle = document.getElementById('theme-toggle');
+
+const poses = {
+  normal: ['scooter', 'faces', 'dumbbell'],
+  fun: ['laugh', 'stumble', 'flex'],
+  hello: ['wave', 'wave', 'wave'],
+};
+const captions = [
+  'Макс: самокат по офису',
+  'Расул: шутки и импровизация',
+  'Ваня: очки и гантеля',
+];
+
+let mode = 'normal';
+let dark = false;
+
+try {
+  const app = new Application();
+  await app.init({
+    width: 1000,
+    height: 480,
+    background: '#eeede7',
+    antialias: true,
+    resolution: devicePixelRatio,
+    autoDensity: true,
+  });
+  stage.append(app.canvas);
+
+  const world = new Container({ sortableChildren: true });
+  const scene = buildScene(world);
+  const campus = buildCampus(world);
+  const office = new Office(world, scene, campus);
+
+  world.scale.set(1.1);
+  world.position.set(500, 90);
+  app.stage.addChild(world);
+
+  const residents = office.residents;
+  residents.setZoom(1.1);
+  office.setTheme(dark);
+
+  const modeButtons = Array.from(document.querySelectorAll('button[data-mode]'));
+  modeButtons.forEach((btn) => {
+    btn.addEventListener('click', () => {
+      mode = btn.dataset.mode || 'normal';
+      modeButtons.forEach((b) => b.classList.toggle('primary', b === btn));
+      residents.life.people.forEach((r) => { r.age = 0; });
+    });
+  });
+
+  themeToggle?.addEventListener('click', () => {
+    dark = !dark;
+    document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
+    app.renderer.background.color = dark ? '#111513' : '#eeede7';
+    office.setTheme(dark);
+  });
+
+  app.ticker.add((t) => {
+    const dt = t.deltaMS / 1000;
+    residents.life.people.forEach((r, i) => {
+      Object.assign(r, {
+        x: 9 + i * 2,
+        y: 12 + (i % 2),
+        action: poses[mode][i],
+        text: captions[i],
+        remaining: 999,
+        path: [],
+        moving: false,
+        age: r.age + dt,
+      });
+    });
+    office.update(0);
+    residents.update(0, []);
+  });
+} catch (err) {
+  fallback.hidden = false;
+  fallback.innerHTML = '<h2>Сцена недоступна</h2><p>Не удалось инициализировать WebGL для просмотра анимаций жителей.</p>';
+  console.error(err);
+}
+</script>
+</body>
+</html>

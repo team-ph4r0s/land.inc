@@ -6,7 +6,7 @@ const beat = (action: Action, text: string, seconds = 4): Beat => ({ action, tex
 export const SCRIPTS: Record<ResidentId, Beat[][]> = {
   max: [
     [beat('scooter', 'Самокатный патруль', 3), beat('balance', 'Смотрите, без рук!')],
-    [beat('polish', 'Полирует лысину'), beat('wave', 'Блеск — это стиль')],
+    [beat('polish', 'Полирует лысину'), beat('wave', 'Идеальный блеск')],
     [beat('stretch', 'Разминает спину'), beat('breathe', 'Вдох. Выдох.')],
     [beat('coffee', 'Кофейная инспекция'), beat('snack', 'Нашёл печенье')],
     [beat('watch', 'Следит за работой агентов'), beat('shrug', 'Выглядит убедительно')],
@@ -91,79 +91,86 @@ export class ResidentLife {
     // Finish a partial tile before changing route: interruptions never cut corners.
     const anchor = r.path[0] ?? { x: Math.round(r.x), y: Math.round(r.y) };
     const tail = this.route(anchor, target);
-    if (tail.some((p) => p.x < 0 || p.x >= 24 || p.y < 0 || p.y >= 18)) return;
+    if (tail.some((p) => !Number.isFinite(p.x) || !Number.isFinite(p.y) || p.x < 0 || p.x >= 24 || p.y < 0 || p.y >= 18)) return;
     r.path = [...(Math.hypot(anchor.x - r.x, anchor.y - r.y) > 0.001 ? [anchor] : []), ...tail];
   }
   private solo(r: ResidentState, agents: Point[]): void {
     if (!r.deck.length) r.deck = SCRIPTS[r.id].map((_, i) => i);
-    const index = r.deck.splice(Math.floor(this.random() * r.deck.length), 1)[0];
+    const pick = Math.min(r.deck.length - 1, Math.max(0, Math.floor(this.random() * r.deck.length)));
+    const index = r.deck.splice(pick, 1)[0];
     r.script = SCRIPTS[r.id][index]; r.beat = 0; this.set(r, r.script[0]);
-    let target = SPOTS[Math.floor(this.random() * SPOTS.length)];
+    let target = SPOTS[Math.min(SPOTS.length - 1, Math.max(0, Math.floor(this.random() * SPOTS.length)))];
     if (r.action === 'watch' && agents.length) {
-      const a = agents[Math.floor(this.random() * agents.length)];
-      const near = SPOTS.toSorted((p, q) => Math.hypot(p.x - a.x, p.y - a.y) - Math.hypot(q.x - a.x, q.y - a.y));
+      const a = agents[Math.min(agents.length - 1, Math.max(0, Math.floor(this.random() * agents.length)))];
+      const near = [...SPOTS].sort((p, q) => Math.hypot(p.x - a.x, p.y - a.y) - Math.hypot(q.x - a.x, q.y - a.y));
       target = near[0];
     }
     this.go(r, target);
   }
   greet(id: ResidentId): void {
     if (this.scene && SCENES[this.scene.index].cast.includes(id)) this.endScene();
-    const r = this.people.find((p) => p.id === id)!;
+    const r = this.people.find((p) => p.id === id);
+    if (!r) return;
     // Keep the current hop rather than stopping between two tiles.
     r.path = r.path.slice(0, 1); r.script = []; this.set(r, beat('wave', 'Привет! Я просто живу в офисе.'));
   }
   private endScene(): void {
     if (!this.scene) return;
-    for (const r of this.people) if (SCENES[this.scene.index].cast.includes(r.id)) { r.script = []; r.remaining = 0; }
+    const castIds = SCENES[this.scene.index].cast;
+    for (const r of this.people) if (castIds.includes(r.id)) { r.script = []; r.remaining = 0; }
     this.scene = undefined; this.nextScene = 24 + this.random() * 16;
   }
   update(dt: number, agents: Point[], calm = false): void {
-    if (!this.scene && (this.nextScene -= dt) <= 0) {
+    const step = Number.isFinite(dt) && dt > 0 ? Math.min(dt, 0.25) : 0;
+    if (step === 0) return;
+    if (!this.scene && (this.nextScene -= step) <= 0) {
       const index = this.sceneIndex++ % SCENES.length;
       this.scene = { index, phase: -1, elapsed: 0, gathering: true, age: 0 };
       SCENES[index].cast.forEach((id, i) => {
-        const r = this.people.find((p) => p.id === id)!;
+        const r = this.people.find((p) => p.id === id);
+        if (!r) return;
         this.set(r, beat('chat', `Идёт на встречу: ${SCENES[index].title}`));
         this.go(r, { x: 11 + i, y: 13 });
       });
     }
     for (const r of this.people) {
-      r.age += dt;
+      r.age += step;
       const wasMoving = !!r.path.length;
-      let travel = dt * (r.action === 'scooter' && !calm ? 4.2 : r.action === 'sneak' ? 1.1 : 1.8);
+      let travel = step * (r.action === 'scooter' && !calm ? 4.2 : r.action === 'sneak' ? 1.1 : 1.8);
       while (r.path.length && travel > 0) {
         const p = r.path[0], dx = p.x - r.x, dy = p.y - r.y, d = Math.hypot(dx, dy);
         r.facing = dx - dy < 0 ? -1 : 1;
-        if (d <= travel) { r.x = p.x; r.y = p.y; r.path.shift(); travel -= d; }
+        if (d <= travel || d < 0.0001) { r.x = p.x; r.y = p.y; r.path.shift(); travel -= d; }
         else { r.x += dx / d * travel; r.y += dy / d * travel; travel = 0; }
       }
       r.moving = !!r.path.length;
       if (wasMoving && !r.moving) r.age = 0;
       if (this.scene && SCENES[this.scene.index].cast.includes(r.id)) continue;
-      if (!r.moving && (r.remaining -= dt) <= 0) {
+      if (!r.moving && (r.remaining -= step) <= 0) {
         if (++r.beat < r.script.length) this.set(r, r.script[r.beat]);
         else this.solo(r, agents);
       }
       if (!r.moving && r.action === 'watch' && agents.length) {
-        const a = agents.toSorted((a, b) => Math.hypot(a.x - r.x, a.y - r.y) - Math.hypot(b.x - r.x, b.y - r.y))[0];
+        const a = [...agents].sort((p, q) => Math.hypot(p.x - r.x, p.y - r.y) - Math.hypot(q.x - r.x, q.y - r.y))[0];
         r.facing = a.x - r.x - (a.y - r.y) < 0 ? -1 : 1;
       }
     }
     const scene = this.scene;
     if (!scene) return;
-    scene.age += dt;
+    scene.age += step;
     const script = SCENES[scene.index], cast = this.people.filter((r) => script.cast.includes(r.id));
     if (scene.age > 50) { this.endScene(); return; } // unreachable meeting cannot lock residents
     if (scene.gathering && cast.some((r) => r.moving)) return;
     scene.gathering = false;
-    scene.elapsed -= dt;
+    scene.elapsed -= step;
     if (scene.elapsed <= 0) {
       if (++scene.phase >= script.phases.length) { this.endScene(); return; }
       scene.elapsed = 4;
       for (const r of cast) {
-        this.set(r, script.phases[scene.phase][r.id]!);
-        const other = cast.find((p) => p.id !== r.id)!;
-        r.facing = other.x - r.x - (other.y - r.y) < 0 ? -1 : 1;
+        const nextBeat = script.phases[scene.phase][r.id];
+        if (nextBeat) this.set(r, nextBeat);
+        const other = cast.find((p) => p.id !== r.id);
+        if (other) r.facing = other.x - r.x - (other.y - r.y) < 0 ? -1 : 1;
       }
     }
   }

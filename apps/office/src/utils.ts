@@ -165,10 +165,10 @@ export function detectOs(userAgent?: string, platform?: string): ClientOs {
   const plat = (platform ?? navWithUad?.userAgentData?.platform ?? nav?.platform ?? '').toLowerCase();
   const source = `${plat} ${ua}`;
 
-  if (source.includes('win')) return 'windows';
   if (source.includes('mac') || source.includes('darwin') || source.includes('iphone') || source.includes('ipad') || source.includes('ipod')) {
     return 'macos';
   }
+  if (/(?:^|[\s/;(])win(?:32|64|dows|nt)?(?:$|[\s/;)])/.test(source)) return 'windows';
   return 'linux';
 }
 
