@@ -28,6 +28,7 @@ import { buildMcpLaunchConfig } from './executors/mcp-wire.ts';
 import { ProcessSupervisor } from './process-supervisor.ts';
 import { requestUrl, SessionToken } from './session-token.ts';
 import { LAND_HOME, SettingsService } from './settings.ts';
+import { QuotaService } from './quota.ts';
 import { isForbiddenPath, sanitizeWorkspacePath } from './workspace-path.ts';
 
 const DEFAULT_OFFICE_PORT = 5173;
@@ -46,6 +47,7 @@ const FAKE_SCAN_CANDIDATES: readonly ScanCandidate[] = [
   { executor: 'antigravity', path: '/usr/local/bin/agy', source: 'demo', works: true, version: '2.0.0' },
   { executor: 'gemini', path: '/usr/local/bin/gemini', source: 'demo', works: true, version: '2.0.0' },
   { executor: 'ollama', path: 'http://127.0.0.1:11434', source: 'demo', works: true, version: '0.6.0' },
+  { executor: 'devin', path: '/usr/local/bin/devin', source: 'demo', works: true, version: '2.1.0' },
 ];
 const DEMO_ROOT = '/workspace';
 const DEMO_WORKSPACE_ROOT = resolve(tmpdir(), 'land-demo-workspaces');
@@ -105,15 +107,21 @@ const store = new Store();
 // --fake-agents: tasks go to the fake CLIs from test/fakes and nothing is saved, for working on the UI without models.
 const fake = args.includes('--fake-agents');
 if (args.includes('--demo')) startDemo(store);
-if (!args.includes('--no-real') && !fake) {
-  new ClaudeAdapter(store).start();
-  new CodexAdapter(store).start();
-  new AntigravityAdapter(store).start();
-}
 const dns = new DnsService(fake ? { backend: new FakeDnsBackend(), file: null } : { file: join(LAND_HOME, 'dns-backups.json') });
 if (fake) process.env.FAKE_DELAY_MS ??= '6000';
 const settings = new SettingsService(fake ? null : LAND_HOME);
 const getSettings = () => settings.get();
+const quota = new QuotaService({
+  file: fake ? null : join(LAND_HOME, 'usage.json'),
+  settings: getSettings,
+  demo: fake,
+  onChange: (quotas) => broadcast({ type: 'quotas', quotas }),
+});
+if (!args.includes('--no-real') && !fake) {
+  new ClaudeAdapter(store).start();
+  new CodexAdapter(store, { onQuota: (windows) => quota.recordCliWindows('codex', windows) }).start();
+  new AntigravityAdapter(store).start();
+}
 let catalogRef: ModelCatalogService | undefined;
 const executors = fake ? fakeExecutors() : providerExecutors(getSettings, {
   catalogNote: () => catalogRef?.get().notes.antigravity,
@@ -142,6 +150,7 @@ const board = new TaskBoard(store, {
   file: fake ? null : join(LAND_HOME, 'tasks.json'),
   catalog,
   settings: getSettings,
+  quota,
   supervisor,
   convertAttachment: (path) => mcp.convert(path),
   onTaskDone: () => {
@@ -173,6 +182,8 @@ const team = createTeamCoordinator(
 const runner = createTeamRunner(board, {
   file: fake ? null : join(LAND_HOME, 'team-runs.json'),
   agents: () => agents.list(),
+  settings: getSettings,
+  quota,
   artifactsDir: () => getSettings().teams.artifactsDir || undefined,
   onRun: (run) => broadcast({ type: 'team:updated', run: toDisplayRun(run) }),
   presetStore: { list: () => settings.listPresets(), replace: (list) => settings.replacePresets(list) },
@@ -201,7 +212,7 @@ const boardMessage = (refresh = false): Extract<ServerMessage, { type: 'board' }
   tasks: fake ? board.list().map(toDisplayTask) : board.list(),
 });
 const updates = new UpdatesService((state) => broadcast({ type: 'updates', state }),
-  () => !dns.changing && !board.list().some((t) => ['starting', 'running', 'cancelling'].includes(t.status)) && !team.list().some((t) => ['running', 'stopping'].includes(t.status)) && !runner.list().some((t) => ['running', 'stopping'].includes(t.status)), { fake });
+  () => !dns.changing && !board.list().some((t) => ['starting', 'running', 'cancelling'].includes(t.status)) && !team.list().some((t) => ['running', 'stopping'].includes(t.status)) && !runner.list().some((t) => ['running', 'stopping', 'awaiting_approval'].includes(t.status)), { fake });
 process.on('message', (message: unknown) => {
   const m = record(message);
   const patch = record(m?.patch);
@@ -653,10 +664,13 @@ type DoctorWithAsyncProviders = DoctorService & {
 async function loadProviders(refresh = false): Promise<ProviderInfo[]> {
   const asyncDoctor = doctor as DoctorWithAsyncProviders;
   try {
-    if (typeof asyncDoctor.providersAsync === 'function') {
-      return await asyncDoctor.providersAsync(refresh);
+    const list = typeof asyncDoctor.providersAsync === 'function'
+      ? await asyncDoctor.providersAsync(refresh)
+      : doctor.providers(refresh);
+    for (const p of list) {
+      if (p.authMode) quota.setProviderAuthMode(p.executor, p.authMode);
     }
-    return doctor.providers(refresh);
+    return list;
   } catch (error) {
     console.warn(`[land] Не удалось обновить список провайдеров: ${(error as Error).message}`);
     return doctor.providers(false);
@@ -721,6 +735,7 @@ wss.on('connection', (ws) => {
   send(ws, { type: 'updates', state: updates.state });
   send(ws, { type: 'models:updated', catalog: catalog.get() });
   send(ws, { type: 'agents', agents: agents.list() });
+  send(ws, { type: 'quotas', quotas: quota.snapshots() });
   send(ws, settingsMessage(false));
   void settingsMessageAsync(false).then((m) => { if (ws.readyState === ws.OPEN) send(ws, m); }).catch(() => {});
   send(ws, { type: 'conversations.meta', meta: settings.meta() });
@@ -900,6 +915,15 @@ wss.on('connection', (ws) => {
         runner.resume(msg.id, msg.fromStep, msg.override);
         ack();
         broadcast(boardMessage());
+      } else if (msg.type === 'team.approve') {
+        runner.approve(msg.id, msg.note);
+        ack('Запуск одобрен');
+        broadcast(boardMessage());
+      } else if (msg.type === 'quotas.refresh') {
+        send(ws, { type: 'quotas', quotas: quota.snapshots() });
+      } else if (msg.type === 'quotas.reset') {
+        quota.reset(msg.executor);
+        ack('Локальные счётчики использования сброшены');
       } else if (msg.type === 'team.stop') runner.stop(msg.id);
       else if (msg.type === 'preset.save' || msg.type === 'preset.delete') {
         if (msg.type === 'preset.save') runner.savePreset(msg.preset);
@@ -911,7 +935,7 @@ wss.on('connection', (ws) => {
     } catch (e) {
       if (msg.type === 'backup.export' && reqId) send(ws, { type: 'backup', requestId: reqId, error: (e as Error).message });
       else if (msg.type === 'task.result.get' && reqId) send(ws, { type: 'task:result', requestId: reqId, taskId: String(msg.taskId ?? ''), error: (e as Error).message });
-      else if (reqId && ['agents.save', 'agents.import', 'agents.duplicate', 'agents.delete', 'onboarding.complete', 'settings.update', 'mcp.install', 'backup.import', 'token.rotate', 'cache.clear', 'team.resume', 'preset.save', 'preset.delete', 'artifact.save'].includes(msg.type))
+      else if (reqId && ['agents.save', 'agents.import', 'agents.duplicate', 'agents.delete', 'onboarding.complete', 'settings.update', 'mcp.install', 'backup.import', 'token.rotate', 'cache.clear', 'team.resume', 'team.approve', 'quotas.reset', 'preset.save', 'preset.delete', 'artifact.save'].includes(msg.type))
         send(ws, { type: 'ack', requestId: reqId, ok: false, message: (e as Error).message });
       else if (msg.type === 'updates.install') updates.set({ phase: 'failed', message: (e as Error).message });
       else if ((msg.type === 'task.create' || msg.type === 'team.create' || msg.type === 'task.reply' || msg.type === 'team.start') && msg.requestId)

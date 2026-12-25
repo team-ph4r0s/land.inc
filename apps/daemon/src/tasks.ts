@@ -23,12 +23,15 @@ import { CodexExecutor } from './executors/codex.ts';
 import { AntigravityExecutor } from './executors/antigravity.ts';
 import { GeminiExecutor } from './executors/gemini.ts';
 import { OllamaExecutor } from './executors/ollama.ts';
+import { DevinExecutor } from './executors/devin.ts';
 import { sanitizedChildEnv } from './executors/files.ts';
 import { sanitizeWorkspacePath } from './workspace-path.ts';
 import { HangDetector, killTree, ProcessSupervisor } from './process-supervisor.ts';
 import { readJson, record, writeJson } from './json-store.ts';
 import { applyMcpPipeline, maskSecrets, type McpPipelineOptions } from './mcp.ts';
 import type { ModelCatalogService } from './model-catalog.ts';
+import { resolveEffectiveOrchestration } from './orchestration-policy.ts';
+import type { QuotaService } from './quota.ts';
 
 const MAX_RUNNING = 4;
 const MAX_PROMPT = 100_000;
@@ -74,6 +77,7 @@ export interface BoardOptions {
   file?: string | null;
   catalog?: ModelCatalogService;
   settings?: () => LandSettings;
+  quota?: QuotaService;
   supervisor?: ProcessSupervisor;
   convertAttachment?: McpPipelineOptions['convert'];
   mcpConfig?: (executor: ExecutorId, cwd: string, agentMcp?: readonly McpId[]) => McpLaunchConfig | undefined;
@@ -140,12 +144,15 @@ export class TaskBoard extends EventEmitter<{ task: [Task]; stream: [StreamChunk
   /** FIFO queue of tasks waiting for a concurrency slot or overlapping write lock. */
   private readonly queue: QueuedTask[] = [];
   private draining = false;
+  private cooldownDrainTimer?: ReturnType<typeof setTimeout>;
   /** Swappable in tests. */
   private killTree = killTree;
   private store: Store;
   private readonly options: BoardOptions;
   private catalog?: ModelCatalogService;
   private settings?: () => LandSettings;
+  private quota?: QuotaService;
+  private taskStartMs = new Map<string, number>();
   private supervisor: ProcessSupervisor;
   private convertAttachment?: McpPipelineOptions['convert'];
   private mcpConfig?: BoardOptions['mcpConfig'];
@@ -163,6 +170,7 @@ export class TaskBoard extends EventEmitter<{ task: [Task]; stream: [StreamChunk
     this.options = options;
     this.catalog = options.catalog;
     this.settings = options.settings;
+    this.quota = options.quota;
     this.supervisor = options.supervisor ?? new ProcessSupervisor();
     this.convertAttachment = options.convertAttachment;
     this.mcpConfig = options.mcpConfig;
@@ -172,6 +180,7 @@ export class TaskBoard extends EventEmitter<{ task: [Task]; stream: [StreamChunk
       new AntigravityExecutor(),
       new GeminiExecutor(),
       new OllamaExecutor(),
+      new DevinExecutor(),
     ];
     this.executors = new Map(executors.map((e) => [e.id, e]));
     this.file = options.file === undefined ? join(homedir(), '.land', 'tasks.json') : options.file;
@@ -356,11 +365,21 @@ export class TaskBoard extends EventEmitter<{ task: [Task]; stream: [StreamChunk
     const active = this.tasks.filter((t) => !t.queued && isActiveStatus(t.status));
     const settings = this.settings?.() ?? DEFAULT_SETTINGS;
     const limit = this.settings ? settings.teams.maxConcurrentTasks : MAX_RUNNING;
+    const policy = resolveEffectiveOrchestration(settings);
+    const cooldownMs = this.quota?.cooldownRemainingMs(input.executor) ?? 0;
+    if (cooldownMs > 0 && !options?.queueIfBusy) {
+      const waitSec = Math.max(1, Math.ceil(cooldownMs / 1000));
+      throw new Error(`Провайдер ${input.executor} временно на паузе из-за лимита запросов (осталось ~${waitSec} с). Подождите или выберите другого провайдера.`);
+    }
+    const perProviderCap = this.settings ? policy.maxConcurrentPerProvider : limit;
+    const providerActive = active.filter((t) => t.executor === input.executor).length;
+    const busyProvider = providerActive >= perProviderCap;
     const busyLimit = active.length >= limit;
     // One writer per folder: two agents editing the same files would trample each other's work.
     const busyWrite = input.access === 'write' && active.some((t) => t.access === 'write' && overlaps(t.cwd, cwd));
-    if ((busyLimit || busyWrite) && !options?.queueIfBusy) {
+    if ((busyLimit || busyWrite || busyProvider) && !options?.queueIfBusy) {
       if (busyLimit) throw new Error(`Одновременно выполняется не больше ${limit} задач`);
+      if (busyProvider) throw new Error(`Для ${input.executor} уже выполняется максимум параллельных задач (${perProviderCap}) по правилам защиты аккаунта.`);
       throw new Error('В этой папке уже работает задача с правом записи. Дождитесь её завершения или выберите «Только чтение».');
     }
 
@@ -381,7 +400,7 @@ export class TaskBoard extends EventEmitter<{ task: [Task]; stream: [StreamChunk
     });
     // A reply stays in its conversation; a new task always starts a new one.
     const conversationId = from ? this.tasks.find((t) => t.id === from.continues)?.conversationId ?? from.continues : randomUUID();
-    const shouldQueue = busyLimit || busyWrite;
+    const shouldQueue = busyLimit || busyWrite || busyProvider || cooldownMs > 0;
     const task: Task = {
       id: randomUUID(),
       prompt: settings.security.shieldEnabled && settings.mcp.enabled['agentic-shield'] ? maskSecrets(prompt) : prompt,
@@ -417,6 +436,7 @@ export class TaskBoard extends EventEmitter<{ task: [Task]; stream: [StreamChunk
         extras: options?.extras,
         agentMcp: options?.agentMcp,
       });
+      if (cooldownMs > 0 && !busyLimit && !busyWrite && !busyProvider) this.scheduleCooldownDrain(cooldownMs);
       this.changed(task);
       return task;
     }
@@ -491,6 +511,7 @@ export class TaskBoard extends EventEmitter<{ task: [Task]; stream: [StreamChunk
     this.streamSequences.delete(taskId);
     this.cancels.delete(taskId);
     this.resumes.delete(taskId);
+    this.taskStartMs.delete(taskId);
     const runCleanup = this.cleanups.get(taskId);
     if (runCleanup) {
       this.cleanups.delete(taskId);
@@ -503,17 +524,45 @@ export class TaskBoard extends EventEmitter<{ task: [Task]; stream: [StreamChunk
     this.drainQueue();
   }
 
+  private clearCooldownDrain(): void {
+    if (!this.cooldownDrainTimer) return;
+    clearTimeout(this.cooldownDrainTimer);
+    this.cooldownDrainTimer = undefined;
+  }
+
+  private scheduleCooldownDrain(waitMs: number): void {
+    if (waitMs <= 0) return;
+    this.clearCooldownDrain();
+    this.cooldownDrainTimer = setTimeout(() => {
+      this.cooldownDrainTimer = undefined;
+      this.drainQueue();
+    }, waitMs + 50);
+    this.cooldownDrainTimer.unref?.();
+  }
+
   private drainQueue(): void {
-    if (this.draining || this.queue.length === 0) return;
+    if (this.draining) return;
+    if (this.queue.length === 0) {
+      this.clearCooldownDrain();
+      return;
+    }
     this.draining = true;
+    let minCooldownMs = 0;
     try {
       const settings = this.settings?.() ?? DEFAULT_SETTINGS;
       const limit = this.settings ? settings.teams.maxConcurrentTasks : MAX_RUNNING;
+      const policy = resolveEffectiveOrchestration(settings);
+      const perProviderCap = this.settings ? policy.maxConcurrentPerProvider : limit;
       let madeProgress = true;
       while (madeProgress && this.queue.length > 0) {
         madeProgress = false;
+        minCooldownMs = 0;
         const active = this.tasks.filter((t) => !t.queued && isActiveStatus(t.status));
         let activeCount = active.length;
+        const activeByProvider = new Map<ExecutorId, number>();
+        for (const item of active) {
+          activeByProvider.set(item.executor, (activeByProvider.get(item.executor) ?? 0) + 1);
+        }
         const activeWriters = active.filter((t) => t.access === 'write').map((t) => t.cwd);
         const blockedWriters: string[] = [];
         let index = 0;
@@ -521,11 +570,17 @@ export class TaskBoard extends EventEmitter<{ task: [Task]; stream: [StreamChunk
           const entry = this.queue[index];
           const isWrite = entry.task.access === 'write';
           const slotFull = activeCount >= limit;
+          const coolingMs = this.quota?.cooldownRemainingMs(entry.task.executor) ?? 0;
+          const cooling = coolingMs > 0;
+          const providerFull = (activeByProvider.get(entry.task.executor) ?? 0) >= perProviderCap;
           const writeBlocked = isWrite && (
             activeWriters.some((cwd) => overlaps(cwd, entry.task.cwd)) ||
             blockedWriters.some((cwd) => overlaps(cwd, entry.task.cwd))
           );
-          if (slotFull || writeBlocked) {
+          if (slotFull || writeBlocked || providerFull || cooling) {
+            if (cooling && !slotFull && !writeBlocked && !providerFull) {
+              minCooldownMs = minCooldownMs === 0 ? coolingMs : Math.min(minCooldownMs, coolingMs);
+            }
             if (isWrite) blockedWriters.push(entry.task.cwd);
             index++;
             continue;
@@ -533,12 +588,15 @@ export class TaskBoard extends EventEmitter<{ task: [Task]; stream: [StreamChunk
           this.queue.splice(index, 1);
           entry.task.queued = undefined;
           activeCount++;
+          activeByProvider.set(entry.task.executor, (activeByProvider.get(entry.task.executor) ?? 0) + 1);
           if (isWrite) activeWriters.push(entry.task.cwd);
           this.changed(entry.task);
           this.run(entry.task, entry.prompt, entry.capture, entry.extras, entry.agentMcp);
           madeProgress = true;
         }
       }
+      if (this.queue.length === 0) this.clearCooldownDrain();
+      else if (minCooldownMs > 0) this.scheduleCooldownDrain(minCooldownMs);
     } finally {
       this.draining = false;
     }
@@ -635,6 +693,7 @@ export class TaskBoard extends EventEmitter<{ task: [Task]; stream: [StreamChunk
     }
 
     this.procs.set(task.id, child);
+    this.taskStartMs.set(task.id, Date.now());
     this.supervisor.register(child);
     this.hangs.start(task.id, child);
     if (task.agentId) this.hangs.setAgent(task.id, task.agentId);
@@ -676,6 +735,7 @@ export class TaskBoard extends EventEmitter<{ task: [Task]; stream: [StreamChunk
         return;
       }
       if (result.signedOut) this.cached = undefined;
+      this.recordTelemetry(task, result);
       if (result.ok) this.finish(task, 'done', result.text || 'Готово');
       else this.finish(task, 'failed', result.text);
       this.cleanup(task.id);
@@ -688,6 +748,7 @@ export class TaskBoard extends EventEmitter<{ task: [Task]; stream: [StreamChunk
   private runHttp(task: Task, prepared: PreparedRun, output: OutputParser): void {
     const controller = new AbortController();
     this.httpControllers.set(task.id, controller);
+    this.taskStartMs.set(task.id, Date.now());
     this.hangs.start(task.id);
     if (task.agentId) this.hangs.setAgent(task.id, task.agentId);
     if (task.status === 'starting') {
@@ -699,7 +760,7 @@ export class TaskBoard extends EventEmitter<{ task: [Task]; stream: [StreamChunk
       this.hangs.touch(task.id);
       this.queueStream(task.id, delta);
     };
-    const onDone = (result: { ok: boolean; text?: string; signedOut?: boolean }) => {
+    const onDone = (result: import('./executors/types.ts').RunResult) => {
       if (settled) return;
       settled = true;
       this.flushStream(task.id, true);
@@ -708,6 +769,7 @@ export class TaskBoard extends EventEmitter<{ task: [Task]; stream: [StreamChunk
         this.finish(task, 'cancelled', last);
       } else {
         if (result.signedOut) this.cached = undefined;
+        this.recordTelemetry(task, result);
         if (result.ok) this.finish(task, 'done', result.text || 'Готово');
         else this.finish(task, 'failed', result.text);
       }
@@ -722,6 +784,32 @@ export class TaskBoard extends EventEmitter<{ task: [Task]; stream: [StreamChunk
         this.finish(task, 'failed', launchError(e as NodeJS.ErrnoException));
       }
       this.cleanup(task.id);
+    }
+  }
+
+  private recordTelemetry(task: Task, result: import('./executors/types.ts').RunResult): void {
+    const started = this.taskStartMs.get(task.id);
+    const durationMs = started !== undefined ? Math.max(0, Date.now() - started) : undefined;
+    if (result.usage || durationMs !== undefined) {
+      task.usage = {
+        ...(result.usage ?? {}),
+        ...(durationMs !== undefined ? { durationMs } : {}),
+      };
+    }
+    if (result.rateLimited) task.rateLimited = true;
+    try {
+      this.quota?.recordRun({
+        executor: task.executor,
+        model: task.model,
+        ok: result.ok,
+        usage: task.usage,
+        error: result.ok ? undefined : result.text,
+        rateLimited: result.rateLimited,
+        retryAfterMs: result.retryAfterMs,
+        windows: result.rateLimitWindows,
+      });
+    } catch {
+      /* Telemetry failures must never break task settlement. */
     }
   }
 

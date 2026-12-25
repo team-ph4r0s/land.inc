@@ -118,7 +118,7 @@ const rules: Rules = {
   security: { shieldEnabled: bool },
   orchestration: {
     policy: oneOf('safe', 'balanced', 'custom'),
-    maxConcurrentPerProvider: (v) => integer(v, 1, 4),
+    maxConcurrentPerProvider: (v) => integer(v, 1, 8),
     minStepDelayMs: (v) => integer(v, 0, 30_000),
     stopOnRateLimit: bool,
     pauseBeforeWrite: bool,

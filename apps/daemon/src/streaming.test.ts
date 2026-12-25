@@ -69,6 +69,8 @@ test('eight tasks can stream independent large outputs with a configured capture
   ].join('\n'));
   const settings = structuredClone(DEFAULT_SETTINGS);
   settings.teams.maxConcurrentTasks = 8;
+  settings.orchestration.policy = 'custom';
+  settings.orchestration.maxConcurrentPerProvider = 8;
   settings.teams.captureLimitChars = 300_000;
   const file = join(cwd, 'tasks.json');
   const executors = [new ClaudeExecutor({ command: { command: process.execPath, args: [script] } })];

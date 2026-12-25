@@ -4,13 +4,15 @@ import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { ALLOWED_CLI_FLAGS, EXECUTOR_IDS, ROLE_LABEL, TEMPERATURE, isCustomModelId } from '@land/protocol';
 import type {
-  Access, AdvancedSettings, AgentProfile, ArtifactKind, BoardConfig, Executor, McpId, NewTeamRun,
+  Access, AdvancedSettings, AgentProfile, ArtifactKind, BoardConfig, Executor, LandSettings, McpId, NewTeamRun,
   OverflowStrategy, StepArtifact, StepKind, Task, TeamCheckpoint, TeamRun, TeamStep, TeamStepSpec,
   TemperaturePreset, Topology, Verdict, WorkflowPreset,
 } from '@land/protocol';
 import { cliFailure } from './ansi.ts';
 import { readJson, record, writeJson } from './json-store.ts';
 import { compactContext, maskSecrets } from './mcp.ts';
+import { computePacedDelayMs, isRateLimitText, resolveEffectiveOrchestration } from './orchestration-policy.ts';
+import type { QuotaService } from './quota.ts';
 import { sanitizeWorkspacePath } from './workspace-path.ts';
 
 export { MAX_PARTICIPANTS, createTeamCoordinator, handoffText, buildPrompt } from './team-legacy.ts';
@@ -82,6 +84,9 @@ export interface RunnerOptions {
   artifactsDir?: (run: TeamRun) => string | undefined;
   onStage?: (run: TeamRun, step: TeamStep, stage: string) => void;
   presetStore?: { list(): WorkflowPreset[]; replace(list: WorkflowPreset[]): void };
+  settings?: () => LandSettings;
+  quota?: QuotaService;
+  stepDelayMs?: number;
 }
 
 export const BUILTIN_PRESETS: WorkflowPreset[] = [
@@ -114,6 +119,13 @@ export const BUILTIN_PRESETS: WorkflowPreset[] = [
       { title: 'Тимлид', executor: 'claude', model: '', access: 'read', produces: 'Plan', kind: 'manager' },
       { title: 'Кодер', executor: 'codex', model: '', access: 'read', produces: 'Generic', kind: 'worker' },
       { title: 'Исследователь', executor: 'antigravity', model: '', access: 'read', produces: 'Generic', kind: 'worker' },
+    ] },
+  { id: 'cross-ai-gemini-swe', name: 'Связка: Gemini + SWE-2.1 Max', builtin: true, topology: 'orchestrator',
+    description: 'Gemini проектирует и проверяет, Devin SWE-2.1 Max вносит правки после вашего подтверждения.',
+    steps: [
+      { title: 'Архитектор и план', executor: 'gemini', model: 'gemini-2.5-pro', access: 'read', produces: 'Plan', kind: 'worker' },
+      { title: 'Реализация (SWE-2.1 Max)', executor: 'devin', model: 'swe-2.1', effort: 'max', access: 'write', produces: 'ImplementationDiff', kind: 'worker' },
+      { title: 'Проверка результата', executor: 'gemini', model: 'gemini-2.5-pro', access: 'read', produces: 'VerificationReport', kind: 'critic' },
     ] },
 ];
 
@@ -180,8 +192,9 @@ function validRunsFile(value: unknown): value is SavedRunsFile {
     && (data.presets ?? []).every((p) => { const item = record(p); return !!item && typeof item.id === 'string' && typeof item.name === 'string' && Array.isArray(item.steps); });
 }
 
-function isNonRetryableFailure(task: Task, error: string): boolean {
+function isNonRetryableFailure(task: Task, error: string, stopOnRateLimit = true): boolean {
   if (task.orphans === true || (task as Task & { signedOut?: boolean }).signedOut === true) return true;
+  if (stopOnRateLimit && (task.rateLimited === true || isRateLimitText(error))) return true;
   if (NON_RETRYABLE_RE.test(error)) return true;
   const classified = cliFailure('', error);
   return !!classified?.signedOut || !!classified?.text?.startsWith('Модель не найдена');
@@ -292,14 +305,35 @@ export function createTeamRunner(board: RunnerBoard, options: RunnerOptions = {}
   const getPresets = () => options.presetStore?.list() ?? ownPresets;
   const pending = new Map<string, Pending>();
   const retryTimers = new Map<string, Map<number, ReturnType<typeof setTimeout>>>();
+  const pacingTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const approvedSteps = new Map<string, Set<string>>();
   const pendingRevision = new Map<string, number>();
+
+  const getPolicy = () => resolveEffectiveOrchestration(options.settings?.());
+  const shouldPauseBeforeWrite = (run: TeamRun) =>
+    options.settings ? getPolicy().pauseBeforeWrite : run.topology === 'orchestrator';
+  const effectiveStepDelayMs = () =>
+    options.stepDelayMs !== undefined
+      ? Math.max(0, options.stepDelayMs)
+      : (options.settings ? getPolicy().minStepDelayMs : 0);
+  const approvalKey = (stepIndex: number, iteration: number) => `${stepIndex}:${iteration}`;
+  const isStepApproved = (run: TeamRun, stepIndex: number) =>
+    approvedSteps.get(run.id)?.has(approvalKey(stepIndex, run.iteration)) ?? false;
+
+  const clearPacingTimer = (runId: string) => {
+    const timer = pacingTimers.get(runId);
+    if (timer) {
+      clearTimeout(timer);
+      pacingTimers.delete(runId);
+    }
+  };
 
   const save = () => {
     if (!file) return;
     try { writeJson(file, { version: 1, runs, presets: ownPresets }, validRunsFile); }
     catch (e) { console.log(`[team] не удалось сохранить запуски: ${(e as Error).message}`); }
   };
-  const live = (r: TeamRun) => r.status === 'running' || r.status === 'stopping';
+  const live = (r: TeamRun) => r.status === 'running' || r.status === 'stopping' || r.status === 'awaiting_approval';
   const changed = (run: TeamRun) => {
     let finished = 0;
     runs = runs.filter((r) => live(r) || finished++ < RUNS_KEPT);
@@ -346,7 +380,7 @@ export function createTeamRunner(board: RunnerBoard, options: RunnerOptions = {}
         runs = saved.runs.filter((r) => r && typeof r.id === 'string' && Array.isArray(r.steps));
         if (Array.isArray(saved.presets)) ownPresets = saved.presets.filter((p) => p && typeof p.id === 'string' && !p.builtin);
       }
-      for (const r of runs) if (live(r)) {
+      for (const r of runs) if (r.status === 'running' || r.status === 'stopping') {
         for (const s of r.steps) if (s.status === 'running') { s.status = 'failed'; s.error = RUN_RESTARTED; }
         Object.assign(r, { status: 'failed', reason: RUN_RESTARTED, finishedAt: Date.now() });
       }
@@ -397,6 +431,7 @@ export function createTeamRunner(board: RunnerBoard, options: RunnerOptions = {}
     if (topology === 'critic-loop' && (steps[0]?.kind !== 'worker' || !steps.some((s) => s.kind === 'critic'))) throw new Error('Цикл рецензирования: первым идёт автор, нужен критик');
     if (topology === 'council' && (steps.at(-1)?.kind !== 'synthesizer' || steps.length < 3)) throw new Error('Консилиум: нужно минимум два участника и синтезатор последним шагом');
     if (topology === 'manager' && (steps[0]?.kind !== 'manager' || steps.length < 2)) throw new Error('Тимлид: первым шагом идёт тимлид, нужен хотя бы один специалист');
+    if (topology === 'orchestrator' && steps.length < 2) throw new Error('Кросс-ИИ оркестратор: добавьте минимум два этапа');
   }
 
   function start(input: NewTeamRun): TeamRun {
@@ -485,10 +520,49 @@ export function createTeamRunner(board: RunnerBoard, options: RunnerOptions = {}
   function advance(run: TeamRun) {
     if (run.status === 'running') {
       const now = next(run);
-      if (!now.length && !busy(run)) finish(run);
-      for (const index of now) {
-        launch(run, index);
-        if (run.status !== 'running') break;
+      if (!now.length && !busy(run)) {
+        finish(run);
+      } else {
+        const policy = getPolicy();
+        const totalLaunches = run.steps.reduce((sum, s) => sum + s.attempts, 0);
+        if (now.length > 0 && totalLaunches >= policy.maxStepsPerRun) {
+          fail(run, now[0], `Достигнут лимит запусков шагов (${policy.maxStepsPerRun}) по правилам защиты аккаунтов.`);
+          changed(run);
+          return;
+        }
+        const gateIdx = shouldPauseBeforeWrite(run) && run.artifacts.length > 0
+          ? now.find((idx) => run.steps[idx]?.access === 'write' && !isStepApproved(run, idx))
+          : undefined;
+        if (gateIdx !== undefined) {
+          run.status = 'awaiting_approval';
+          run.awaitingApprovalStep = gateIdx;
+          run.current = gateIdx;
+          run.reason = 'Ожидается подтверждение перед внесением правок в файлы.';
+          changed(run);
+          return;
+        }
+        const delayMs = run.artifacts.length > 0 ? computePacedDelayMs(effectiveStepDelayMs()) : 0;
+        if (delayMs > 0 && now.length > 0) {
+          clearPacingTimer(run.id);
+          const timer = setTimeout(() => {
+            pacingTimers.delete(run.id);
+            if (run.status !== 'running') return;
+            for (const index of now) {
+              if (run.steps[index]?.status !== 'waiting') continue;
+              launch(run, index);
+              if (run.status !== 'running') break;
+            }
+            changed(run);
+          }, delayMs);
+          timer.unref?.();
+          pacingTimers.set(run.id, timer);
+          changed(run);
+          return;
+        }
+        for (const index of now) {
+          launch(run, index);
+          if (run.status !== 'running') break;
+        }
       }
     }
     changed(run);
@@ -577,6 +651,7 @@ export function createTeamRunner(board: RunnerBoard, options: RunnerOptions = {}
       run.anchor ? `Якорь команды — неизменяемые факты (имена, сюжет, инварианты API). Не противоречь им и не меняй их:\n<<<ЯКОРЬ\n${fence(run.anchor)}\nЯКОРЬ>>>` : '',
       profileText(step),
       subtask ? `Подзадача от тимлида:\n<<<ПОДЗАДАЧА\n${fence(subtask)}\nПОДЗАДАЧА>>>` : '',
+      run.approvalNote && step.access === 'write' ? `Уточнение пользователя перед запуском:\n<<<УТОЧНЕНИЕ\n${fence(run.approvalNote)}\nУТОЧНЕНИЕ>>>` : '',
     ].filter(Boolean).join('\n\n');
     let instruction = KIND_TASK[step.produces];
     if (step.kind === 'critic') instruction += ' Последней строкой ответа напиши «ВЕРДИКТ: APPROVED», если критических проблем нет, или «ВЕРДИКТ: NEEDS_REVISION», если нужна доработка.';
@@ -672,7 +747,9 @@ export function createTeamRunner(board: RunnerBoard, options: RunnerOptions = {}
         ? `Тайм-аут шага (${Math.round((step.advanced?.timeoutMs ?? 0) / 60_000)} мин)`
         : task.result ?? 'Шаг завершился ошибкой';
       const retries = step.advanced?.retries ?? 0;
-      if (!userStop && !isNonRetryableFailure(task, error) && run.status === 'running' && step.attempts <= retries) {
+      const stopOnRateLimit = getPolicy().stopOnRateLimit;
+      const isLimitHit = stopOnRateLimit && (task.rateLimited === true || isRateLimitText(error));
+      if (!userStop && !isNonRetryableFailure(task, error, stopOnRateLimit) && run.status === 'running' && step.attempts <= retries) {
         step.status = 'waiting';
         step.error = `${error} — повтор ${step.attempts}/${retries}`;
         changed(run);
@@ -693,9 +770,12 @@ export function createTeamRunner(board: RunnerBoard, options: RunnerOptions = {}
         fail(run, p.step, `Шаг ${p.step + 1} (${step.title}): ${error}`);
       } else {
         step.status = userStop ? 'cancelled' : 'failed';
-        step.error = userStop ? STOPPED : error;
+        const displayError = !userStop && isLimitHit
+          ? 'Достигнут лимит провайдера — автоповтор отключён для защиты аккаунта. Подождите окончания паузы или нажмите «Продолжить», выбрав другого провайдера.'
+          : error;
+        step.error = userStop ? STOPPED : displayError;
         if (userStop) settleStop(run);
-        else if (run.status === 'running') fail(run, p.step, `Шаг ${p.step + 1} (${step.title}): ${error}`);
+        else if (run.status === 'running') fail(run, p.step, `Шаг ${p.step + 1} (${step.title}): ${displayError}`);
       }
       changed(run);
       return true;
@@ -726,7 +806,7 @@ export function createTeamRunner(board: RunnerBoard, options: RunnerOptions = {}
     return true;
   }
 
-  const clearRunTimers = (runId: string) => { clearRetryTimers(runId); pendingRevision.delete(runId); };
+  const clearRunTimers = (runId: string) => { clearRetryTimers(runId); clearPacingTimer(runId); pendingRevision.delete(runId); };
 
   function restoreCriticLoop(run: TeamRun, fromStep: number) {
     const criticIdx = run.steps.findIndex((s) => s.kind === 'critic');
@@ -782,9 +862,30 @@ export function createTeamRunner(board: RunnerBoard, options: RunnerOptions = {}
     return structuredClone(run);
   }
 
+  function approve(id: string, note?: string): TeamRun {
+    const run = find(id);
+    if (!run) throw new Error('Запуск не найден');
+    if (run.status !== 'awaiting_approval' || run.awaitingApprovalStep === undefined) {
+      throw new Error('Этот запуск не ожидает подтверждения');
+    }
+    const stepIndex = run.awaitingApprovalStep;
+    const set = approvedSteps.get(run.id) ?? new Set<string>();
+    set.add(approvalKey(stepIndex, run.iteration));
+    approvedSteps.set(run.id, set);
+    const trimmedNote = typeof note === 'string' ? note.trim().slice(0, 4_000) : '';
+    if (trimmedNote) run.approvalNote = trimmedNote;
+    else delete run.approvalNote;
+    run.status = 'running';
+    run.awaitingApprovalStep = undefined;
+    run.reason = undefined;
+    advance(run);
+    return structuredClone(run);
+  }
+
   function stop(id: string): void {
     const run = find(id);
     if (!run || !live(run)) return;
+    run.awaitingApprovalStep = undefined;
     run.status = 'stopping';
     clearRunTimers(run.id);
     for (const [taskId, p] of [...pending].filter(([, entry]) => entry.runId === id)) {
@@ -813,7 +914,7 @@ export function createTeamRunner(board: RunnerBoard, options: RunnerOptions = {}
   function setPresets(list: WorkflowPreset[]) { if (options.presetStore) return options.presetStore.replace(list); ownPresets = list; save(); }
 
   return {
-    start, onTask, resume, stop, savePreset, deletePreset,
+    start, onTask, resume, approve, stop, savePreset, deletePreset,
     list: () => runs.map((r) => structuredClone(r)),
     presets: () => [...BUILTIN_PRESETS, ...getPresets()].map((p) => structuredClone(p)),
   };

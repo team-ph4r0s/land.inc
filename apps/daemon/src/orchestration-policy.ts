@@ -95,7 +95,7 @@ export function resolveEffectiveOrchestration(settings?: Pick<LandSettings, 'orc
 
   return {
     policy: 'custom',
-    maxConcurrentPerProvider: clampInt(raw.maxConcurrentPerProvider, DEFAULT_ORCHESTRATION.maxConcurrentPerProvider, 1, 4),
+    maxConcurrentPerProvider: clampInt(raw.maxConcurrentPerProvider, DEFAULT_ORCHESTRATION.maxConcurrentPerProvider, 1, 8),
     minStepDelayMs: clampInt(raw.minStepDelayMs, DEFAULT_ORCHESTRATION.minStepDelayMs, 0, 30_000),
     stopOnRateLimit: typeof raw.stopOnRateLimit === 'boolean' ? raw.stopOnRateLimit : DEFAULT_ORCHESTRATION.stopOnRateLimit,
     pauseBeforeWrite: typeof raw.pauseBeforeWrite === 'boolean' ? raw.pauseBeforeWrite : DEFAULT_ORCHESTRATION.pauseBeforeWrite,
