@@ -276,3 +276,36 @@ export function osShortcutHint(key: string): string {
   }
   return `${mod}+${trimmed}`;
 }
+
+export function formatTokens(n?: number): string {
+  if (typeof n !== 'number' || !Number.isFinite(n) || n <= 0) return '0';
+  if (n < 1_000) return String(Math.round(n));
+  if (n < 1_000_000) return `${(n / 1_000).toFixed(n < 10_000 ? 1 : 0).replace(/\.0$/, '')}k`;
+  return `${(n / 1_000_000).toFixed(n < 10_000_000 ? 2 : 1).replace(/\.0+$/, '').replace(/(\.\d)0$/, '$1')}M`;
+}
+
+export function formatDuration(ms?: number): string {
+  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms <= 0) return '';
+  const totalSec = Math.round(ms / 1_000);
+  if (totalSec < 1) return '<1 с';
+  if (totalSec < 60) return `${totalSec} с`;
+  const min = Math.floor(totalSec / 60);
+  const sec = totalSec % 60;
+  if (min < 60) return sec > 0 ? `${min} мин ${sec} с` : `${min} мин`;
+  const hours = Math.floor(min / 60);
+  const remMin = min % 60;
+  return remMin > 0 ? `${hours} ч ${remMin} мин` : `${hours} ч`;
+}
+
+export function formatCountdown(untilMs: number, now = Date.now()): string {
+  if (!Number.isFinite(untilMs)) return '';
+  const remaining = Math.max(0, Math.ceil((untilMs - now) / 1_000));
+  if (remaining <= 0) return '0 с';
+  if (remaining < 60) return `${remaining} с`;
+  const min = Math.floor(remaining / 60);
+  const sec = remaining % 60;
+  if (min < 60) return sec > 0 ? `${min} мин ${sec} с` : `${min} мин`;
+  const hours = Math.floor(min / 60);
+  const remMin = min % 60;
+  return remMin > 0 ? `${hours} ч ${remMin} мин` : `${hours} ч`;
+}

@@ -186,6 +186,12 @@ function drawBody(g: Graphics, look: Look, bodyTop: number, bodyBottom: number):
       g.roundRect(-7.5, bodyBottom - 2.6, 15, 2.6, 1.2).fill(darkTrim);
       g.rect(-4, bodyTop + 5.5, 8, 1).fill({ color: 0xffffff, alpha: 0.22 });
       break;
+    case 'devin':
+      // Crisp engineering jacket lapels + teal badge strip
+      g.poly([-6, bodyTop, 0, bodyTop + 5, 6, bodyTop]).fill(0x1f3640);
+      g.rect(-1, bodyTop + 4.5, 2, 7).fill(0x78c7db);
+      g.roundRect(2.5, bodyTop + 5, 4, 2, 0.8).fill(0x78c7db);
+      break;
     case 'demo':
       g.poly([-3.5, bodyTop, 0, bodyTop + 3.8, 3.5, bodyTop]).fill({ color: 0xffffff, alpha: 0.45 });
       break;
@@ -233,6 +239,11 @@ function drawHair(g: Graphics, look: Look, hy: number, R: number): void {
       g.ellipse(-5, hy - R + 4.5, 5, 3.6).fill(look.hair);
       g.ellipse(0, hy - R + 4, 6, 4).fill(look.hair);
       g.ellipse(5, hy - R + 4.5, 5, 3.6).fill(look.hair);
+      break;
+    case 'devin':
+      // Clean swept-back engineering fringe
+      g.ellipse(0, hy - R + 3.2, R - 0.5, 4.8).fill(look.hair);
+      g.ellipse(-4, hy - R + 1, 3.5, 3).fill(look.hair);
       break;
     case 'haiku':
     case 'reviewer':
@@ -409,6 +420,10 @@ function drawHeadwear(g: Graphics, look: Look, hy: number, R: number, t: number)
       g.ellipse(0, top + 1.5, R - 1, 4.5).fill(0x3d8b6c);
       g.roundRect(-R + 0.5, top + 1.2, R * 2 - 1, 3.6, 1.6).fill(0x2b453a);
       break;
+    case 'devin': // crisp engineering visor band
+      g.roundRect(-R + 0.5, top + 2, R * 2 - 1, 3.2, 1.4).fill(0x2a5c6b);
+      g.roundRect(-7.5, top + 2.8, 15, 2, 0.9).fill({ color: 0x78c7db, alpha: 0.9 });
+      break;
     case 'demo': // party hat
       g.poly([-6, top + 3, 6, top + 3, 0, top - 10]).fill(0xf472b6);
       g.circle(0, top - 10, 1.8).fill(0xfde047);
@@ -470,6 +485,8 @@ function headClearance(look: Look, customCap: boolean): number {
       return 11;
     case 'ollama':
       return 9;
+    case 'devin':
+      return 6;
     case 'opus':
     case 'haiku':
     case 'sonnet':

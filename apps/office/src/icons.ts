@@ -44,7 +44,12 @@ export type IconName =
   | 'retry'
   | 'eye'
   | 'keyboard'
-  | 'compass';
+  | 'compass'
+  | 'gauge'
+  | 'pause'
+  | 'arrowUp'
+  | 'arrowDown'
+  | 'layers';
 
 export const ICONS: Record<IconName, string> = {
   logo: '<path d="M12 2.5 20.5 7.25v9.5L12 21.5l-8.5-4.75v-9.5Z"/><path d="M3.5 7.25 12 12l8.5-4.75"/><path d="M12 12v9.5"/>',
@@ -97,6 +102,11 @@ export const ICONS: Record<IconName, string> = {
   keyboard:
     '<rect x="2.5" y="6" width="19" height="12" rx="2"/><path d="M6.5 10h.01"/><path d="M10 10h.01"/><path d="M13.5 10h.01"/><path d="M17 10h.01"/><path d="M6.5 13h.01"/><path d="M17.5 13h.01"/><path d="M9.5 13.5h5"/>',
   compass: '<circle cx="12" cy="12" r="9"/><path d="m15.6 8.4-2.1 5.1-5.1 2.1 2.1-5.1Z"/>',
+  gauge: '<path d="M12 14l4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/>',
+  pause: '<rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/>',
+  arrowUp: '<path d="M12 19V5"/><path d="m6 11 6-6 6 6"/>',
+  arrowDown: '<path d="M12 5v14"/><path d="m6 13 6 6 6-6"/>',
+  layers: '<path d="m12 2 9 5-9 5-9-5 9-5Z"/><path d="m3 12 9 5 9-5"/><path d="m3 17 9 5 9-5"/>',
 };
 
 function escapeAttr(value: string): string {

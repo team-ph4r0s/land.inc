@@ -22,6 +22,7 @@ import { DnsPanel } from './dns';
 import { UpdatePanel } from './updates';
 import { SettingsPanel } from './settings';
 import { McpMenuComponent } from './mcp-menu';
+import { LimitsMenuComponent } from './limits-menu';
 import { mountConnectionBanner } from './connection-banner';
 import { createOnboarding } from './onboarding';
 import { mountShortcuts } from './shortcuts';
@@ -453,6 +454,13 @@ const settingsPanel = new SettingsPanel(sidebar.settingsPane, (m) => sendMsg(m))
 const appBar = document.querySelector<HTMLElement>('.app-bar')!;
 const mcpMenu = new McpMenuComponent(appBar, (m) => sendMsg(m));
 onCleanup(() => mcpMenu.destroy());
+const limitsMenu = new LimitsMenuComponent(appBar, (m) => sendMsg(m), {
+  onOpenSettings: () => {
+    sidebar.openSettings('teams');
+    settingsPanel.showSection('teams');
+  },
+});
+onCleanup(() => limitsMenu.destroy());
 
 const bannerEl = document.getElementById('connection-banner');
 if (bannerEl) {
@@ -479,6 +487,7 @@ const shortcuts = mountShortcuts({
   onOpenSettings: () => sidebar.show('settings'),
   onEscape: () => {
     mcpMenu.close?.();
+    limitsMenu.close?.();
     sidebar.closeDrawers();
   },
   triggerEl: document.getElementById('shortcuts-toggle'),
@@ -600,6 +609,9 @@ function handleServerMessage(m: ServerMessage): void {
       return;
     case 'mcp':
       store.setMcp(m.mcp);
+      return;
+    case 'quotas':
+      store.setQuotas(m.quotas);
       return;
     case 'teams':
       latestTeamRuns = [...m.runs];

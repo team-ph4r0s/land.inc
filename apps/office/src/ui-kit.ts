@@ -7,7 +7,7 @@ import {
 } from '@land/protocol';
 import { icon } from './icons';
 import { store } from './store';
-import { base, esc, providerLabel } from './utils';
+import { base, esc, formatCountdown, formatTokens, providerLabel } from './utils';
 
 export { base, esc };
 
@@ -414,6 +414,7 @@ function customPlaceholder(executor: Executor): string {
   if (executor === 'claude') return 'Например: claude-sonnet-4-6';
   if (executor === 'codex') return 'Например: gpt-5.4 или o4-mini';
   if (executor === 'antigravity') return 'Например: gemini-2.5-pro или gemini-3.1-pro-high';
+  if (executor === 'devin') return 'Например: swe-2.1 или swe-2.1-ultrafast';
   return 'Идентификатор модели';
 }
 
@@ -422,8 +423,8 @@ function isExecutorId(value: string | undefined): value is Executor {
 }
 
 /**
- * Catalog-backed model selector covering all 5 executors with optgroups,
- * capability labels, validated custom model IDs, and effort selector.
+ * Catalog-backed model selector covering all 6 executors with optgroups,
+ * capability labels, validated custom model IDs, live limit hints, and effort selector.
  */
 export function modelSelect(opts: ModelSelectOptions): ModelSelectController {
   const { container, send, onChange, onExecutorChange } = opts;
@@ -456,6 +457,7 @@ export function modelSelect(opts: ModelSelectOptions): ModelSelectController {
         hidden
       />
       <p class="model-custom-hint" id="${customHintId}" hidden>Допустимы латиница, цифры и символы . _ - : / @ [ ]</p>
+      <div class="model-limit-hint" hidden aria-live="polite"></div>
       <div class="effort-select-row" ${showEffort ? '' : 'hidden'}>
         <label class="effort-label">Уровень рассуждений
           <select class="effort-select" aria-label="Уровень рассуждений"></select>
@@ -468,8 +470,51 @@ export function modelSelect(opts: ModelSelectOptions): ModelSelectController {
   const rescanBtn = container.querySelector<HTMLButtonElement>('.btn-rescan')!;
   const customInputEl = container.querySelector<HTMLInputElement>('.model-custom-input')!;
   const customHintEl = container.querySelector<HTMLElement>('.model-custom-hint')!;
+  const limitHintEl = container.querySelector<HTMLElement>('.model-limit-hint')!;
   const effortSelectEl = container.querySelector<HTMLSelectElement>('.effort-select')!;
   const effortRowEl = container.querySelector<HTMLElement>('.effort-select-row')!;
+
+  function updateLimitHint(): void {
+    const snap = store.getProviderQuota(currentExecutor);
+    if (!snap) {
+      limitHintEl.hidden = true;
+      limitHintEl.textContent = '';
+      limitHintEl.className = 'model-limit-hint';
+      return;
+    }
+    const now = Date.now();
+    if (typeof snap.cooldownUntil === 'number' && snap.cooldownUntil > now) {
+      limitHintEl.hidden = false;
+      limitHintEl.className = 'model-limit-hint is-bad';
+      limitHintEl.textContent = `Провайдер на паузе: осталось ~${formatCountdown(snap.cooldownUntil, now)}`;
+      return;
+    }
+    const modelId = modelSelectEl.value === CUSTOM_MODEL_VAL ? customInputEl.value.trim() : modelSelectEl.value;
+    const modelUsage = modelId ? store.getModelUsage(currentExecutor, modelId) : undefined;
+    const parts: string[] = [];
+    if (snap.status === 'near-limit') parts.push('близко к лимиту');
+    const winWithPct = snap.windows.find((w) => typeof w.usedPercent === 'number' && Number.isFinite(w.usedPercent));
+    if (winWithPct && typeof winWithPct.usedPercent === 'number') {
+      parts.push(`${winWithPct.label}: ${Math.round(winWithPct.usedPercent)}%`);
+    }
+    if (modelUsage && (modelUsage.requestsDay > 0 || modelUsage.inputTokens > 0 || modelUsage.outputTokens > 0)) {
+      const tok = modelUsage.inputTokens > 0 || modelUsage.outputTokens > 0
+        ? ` (${formatTokens(modelUsage.inputTokens)} → ${formatTokens(modelUsage.outputTokens)} ток)`
+        : '';
+      parts.push(`сегодня: ${modelUsage.requestsDay} запр.${tok}`);
+    } else if (snap.source === 'unlimited') {
+      parts.push('локально, без внешнего лимита');
+    }
+    if (parts.length === 0) {
+      limitHintEl.hidden = true;
+      limitHintEl.textContent = '';
+      limitHintEl.className = 'model-limit-hint';
+      return;
+    }
+    limitHintEl.hidden = false;
+    limitHintEl.className = snap.status === 'near-limit' ? 'model-limit-hint is-warn' : 'model-limit-hint';
+    limitHintEl.textContent = parts.join(' · ');
+  }
 
   function updateCustomValidity(): void {
     const isCustom = modelSelectEl.value === CUSTOM_MODEL_VAL;
@@ -564,6 +609,7 @@ export function modelSelect(opts: ModelSelectOptions): ModelSelectController {
 
     updateCustomValidity();
     updateEfforts();
+    updateLimitHint();
   }
 
   function emitChange(): void {
@@ -596,12 +642,14 @@ export function modelSelect(opts: ModelSelectOptions): ModelSelectController {
     }
     updateCustomValidity();
     updateEfforts();
+    updateLimitHint();
     emitChange();
   });
 
   customInputEl.addEventListener('input', () => {
     updateCustomValidity();
     updateEfforts();
+    updateLimitHint();
     emitChange();
   });
 
@@ -625,6 +673,9 @@ export function modelSelect(opts: ModelSelectOptions): ModelSelectController {
 
   const unsub = store.on('catalog', () => {
     populateModels();
+  });
+  const unsubQuotas = store.on('quotas', () => {
+    updateLimitHint();
   });
 
   populateModels();
@@ -655,6 +706,7 @@ export function modelSelect(opts: ModelSelectOptions): ModelSelectController {
     },
     destroy: () => {
       unsub();
+      unsubQuotas();
       if (rescanTimer !== null) {
         window.clearTimeout(rescanTimer);
         rescanTimer = null;

@@ -26,6 +26,8 @@ import {
   downloadBlob,
   esc,
   formatBytes,
+  formatDuration,
+  formatTokens,
   PROVIDER_META,
   providerLabel,
   providerShort,
@@ -171,6 +173,19 @@ function formatTurnsCount(count: number): string {
   return `${count} ходов`;
 }
 
+function renderTurnUsageMeta(t: Task): string {
+  const usage = t.usage;
+  if (!usage) return '';
+  const parts: string[] = [];
+  if (typeof usage.inputTokens === 'number' || typeof usage.outputTokens === 'number') {
+    parts.push(`${formatTokens(usage.inputTokens)} → ${formatTokens(usage.outputTokens)} ток`);
+  }
+  const dur = formatDuration(usage.durationMs);
+  if (dur) parts.push(dur);
+  if (parts.length === 0) return '';
+  return `<div class="usage-meta">${esc(parts.join(' · '))}</div>`;
+}
+
 function normalizeAttachmentInput(raw: string): string[] {
   return raw
     .split(/[\n,;]+/)
@@ -203,6 +218,7 @@ export class TaskBoardPanel {
   private composing = false;
   private browsing = true;
   private search = '';
+  private convFilter: 'all' | 'active' | 'error' = 'all';
   private drafts = new Map<string, ReplyState>();
   private scrolls = new Map<string, number>();
   private messagesKey = '';
@@ -485,6 +501,11 @@ export class TaskBoardPanel {
         <button type="button" data-new aria-pressed="false">${icon('plus', 14)} Новая задача</button>
       </div>
       <input class="conversation-search" type="search" placeholder="Найти разговор..." aria-label="Поиск разговоров" />
+      <div class="conv-filter-bar" role="group" aria-label="Фильтр разговоров">
+        <button type="button" data-conv-filter="all" aria-pressed="true">Все</button>
+        <button type="button" data-conv-filter="active" aria-pressed="false">Активные</button>
+        <button type="button" data-conv-filter="error" aria-pressed="false">С ошибкой</button>
+      </div>
       <form class="task-form">
         <label>Проект
           <select name="project"></select>
@@ -593,6 +614,15 @@ export class TaskBoardPanel {
 
     this.el.querySelector<HTMLInputElement>('.conversation-search')!.addEventListener('input', (e) => {
       this.search = (e.target as HTMLInputElement).value.toLocaleLowerCase();
+      this.renderList();
+    });
+
+    this.el.querySelector('.conv-filter-bar')?.addEventListener('click', (e) => {
+      const btn = (e.target as HTMLElement).closest<HTMLButtonElement>('[data-conv-filter]');
+      if (!btn) return;
+      const value = btn.dataset.convFilter;
+      if (value !== 'all' && value !== 'active' && value !== 'error') return;
+      this.convFilter = value;
       this.renderList();
     });
 
@@ -1441,14 +1471,22 @@ export class TaskBoardPanel {
     const nav = this.list.querySelector<HTMLElement>('.conversation-list')!;
     nav.hidden = !this.browsing;
     this.el.querySelector<HTMLInputElement>('.conversation-search')!.hidden = !this.browsing || this.composing;
+    const filterBar = this.el.querySelector<HTMLElement>('.conv-filter-bar');
+    if (filterBar) {
+      filterBar.hidden = !this.browsing || this.composing;
+      filterBar.querySelectorAll<HTMLButtonElement>('[data-conv-filter]').forEach((btn) => {
+        btn.setAttribute('aria-pressed', String(btn.dataset.convFilter === this.convFilter));
+      });
+    }
 
     const navHtml =
       groups
-        .filter(
-          (c) =>
-            !this.search ||
-            c.turns.some((t) => `${t.prompt} ${t.cwd} ${t.executor}`.toLocaleLowerCase().includes(this.search)),
-        )
+        .filter((c) => {
+          if (this.convFilter === 'active' && !c.turns.some(isLive)) return false;
+          if (this.convFilter === 'error' && !c.turns.some((t) => t.status === 'failed' || t.rateLimited)) return false;
+          if (this.search && !c.turns.some((t) => `${t.prompt} ${t.cwd} ${t.executor}`.toLocaleLowerCase().includes(this.search))) return false;
+          return true;
+        })
         .map((c) => {
           const first = c.turns[0];
           const last = c.turns.at(-1)!;
@@ -1516,6 +1554,8 @@ export class TaskBoardPanel {
           </div>
           <div class="message assistant">
             <div class="message-label">${esc(providerShort(t.executor))}, ${esc(t.model)}, ${esc(STATUS[t.status])}</div>
+            ${renderTurnUsageMeta(t)}
+            ${t.rateLimited ? '<div class="note limit-error">Достигнут лимит запросов (429). Автоповтор остановлен, чтобы защитить аккаунт.</div>' : ''}
             <div class="message-body">${this.renderTurnResult(t)}</div>
             <div class="task-actions">${this.renderTurnActions(t, Boolean(active))}</div>
           </div>

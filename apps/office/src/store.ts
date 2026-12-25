@@ -8,7 +8,9 @@ import {
   type LandSettings,
   type McpStatus,
   type ModelCatalog,
+  type ModelUsageEntry,
   type ProviderInfo,
+  type ProviderQuotaSnapshot,
   type ServerMessage,
   type TeamRun,
   type WorkflowPreset,
@@ -23,6 +25,7 @@ export type StoreEvent =
   | 'conversations'
   | 'doctor'
   | 'providers.scan'
+  | 'quotas'
   | 'connection';
 
 type AckResult = { ok: boolean; message?: string };
@@ -41,6 +44,7 @@ class AppStore {
   settings: LandSettings = structuredClone(DEFAULT_SETTINGS);
   providers: ProviderInfo[] = [];
   mcp: McpStatus[] = [];
+  quotas: ProviderQuotaSnapshot[] = [];
   teamRuns: TeamRun[] = [];
   teamPresets: WorkflowPreset[] = [];
   online = false;
@@ -200,6 +204,21 @@ class AppStore {
   setMcp(mcp: McpStatus[]): void {
     this.mcp = [...mcp];
     this.emit('mcp');
+  }
+
+  setQuotas(quotas: ProviderQuotaSnapshot[]): void {
+    this.quotas = [...quotas];
+    this.emit('quotas');
+  }
+
+  getProviderQuota(executor: Executor): ProviderQuotaSnapshot | undefined {
+    return this.quotas.find((q) => q.executor === executor);
+  }
+
+  getModelUsage(executor: Executor, model: string): ModelUsageEntry | undefined {
+    const snap = this.getProviderQuota(executor);
+    if (!snap) return undefined;
+    return snap.models.find((m) => m.model === model);
   }
 
   setTeams(runs: TeamRun[], presets: WorkflowPreset[]): void {
