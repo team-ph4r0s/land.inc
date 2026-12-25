@@ -1,5 +1,6 @@
 import { stripVTControlCharacters } from 'node:util';
 import type { RunResult } from './executors/types.ts';
+import { parseRetryAfterMs } from './orchestration-policy.ts';
 
 const OSC_PATTERN = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
 const CSI_PATTERN = /\x1b\[[0-?]*[ -/]*[@-~]/g;
@@ -48,7 +49,18 @@ export function cliFailure(hint: string, ...parts: (string | undefined)[]): RunR
   const text = normalizeParts(parts);
   if (!text) return undefined;
   if (AUTH_STRONG_PATTERN.test(text)) return authFailure(hint);
-  if (RATE_LIMIT_PATTERN.test(text)) return { ok: false, text: 'Исчерпан лимит запросов' };
+  if (RATE_LIMIT_PATTERN.test(text)) {
+    const retryAfterMs = parseRetryAfterMs(text);
+    const waitHint = retryAfterMs !== undefined
+      ? ` (пауза ~${retryAfterMs >= 60_000 ? `${Math.ceil(retryAfterMs / 60_000)} мин` : `${Math.ceil(retryAfterMs / 1000)} с`})`
+      : '';
+    return {
+      ok: false,
+      rateLimited: true,
+      ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+      text: `Исчерпан лимит запросов${waitHint}`,
+    };
+  }
   if (MODEL_NOT_FOUND_PATTERN.test(text)) return { ok: false, text: 'Модель не найдена или недоступна для вашего аккаунта' };
   if (CONTEXT_LENGTH_PATTERN.test(text)) return { ok: false, text: 'Превышено окно контекста модели' };
   if (BARE_401_PATTERN.test(text)) return authFailure(hint);

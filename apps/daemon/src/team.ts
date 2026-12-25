@@ -39,7 +39,7 @@ const RUN_RESTARTED = 'Демон перезапустили во время ш�
 const STOPPED = 'Остановлено пользователем';
 const FALLBACK_SUBTASK = 'Выполни свою часть по плану тимлида.';
 
-const VALID_TOPOLOGIES: ReadonlySet<string> = new Set<Topology>(['sequential', 'critic-loop', 'council', 'manager']);
+const VALID_TOPOLOGIES: ReadonlySet<string> = new Set<Topology>(['sequential', 'critic-loop', 'council', 'manager', 'orchestrator']);
 const VALID_OVERFLOW: ReadonlySet<string> = new Set<OverflowStrategy>(['compact', 'trim', 'file']);
 const FORBIDDEN_KEYS: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype']);
 
@@ -434,7 +434,8 @@ export function createTeamRunner(board: RunnerBoard, options: RunnerOptions = {}
     const done = (i: number) => steps[i].status === 'done';
     const last = steps.length - 1;
     switch (run.topology) {
-      case 'sequential': {
+      case 'sequential':
+      case 'orchestrator': {
         const i = steps.findIndex((s) => s.status !== 'done');
         return i >= 0 && idle(i) ? [i] : [];
       }
@@ -498,7 +499,8 @@ export function createTeamRunner(board: RunnerBoard, options: RunnerOptions = {}
     const latest = (stepIndex: number) => [...run.artifacts].reverse().find((a) => a.stepIndex === stepIndex);
     const present = (list: (StepArtifact | undefined)[]) => list.filter((a): a is StepArtifact => !!a);
     switch (run.topology) {
-      case 'sequential': return present(run.steps.slice(0, index).map((_, i) => latest(i)));
+      case 'sequential':
+      case 'orchestrator': return present(run.steps.slice(0, index).map((_, i) => latest(i)));
       case 'council': return step.kind === 'synthesizer' ? present(run.steps.slice(0, index).map((_, i) => latest(i))) : [];
       case 'manager': return index === 0 ? [] : step.kind !== 'synthesizer' ? present([latest(0)]) : present(run.steps.slice(0, index).map((_, i) => latest(i)));
       case 'critic-loop': {

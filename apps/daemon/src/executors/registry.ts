@@ -152,6 +152,27 @@ export const PROVIDER_META: Readonly<Record<Executor, ProviderMeta>> = Object.fr
       write: 'Локальный HTTP-сервер без инструментов записи на диск: изменения возвращаются только в виде текста ответа.',
     },
   }),
+  devin: freezeMeta({
+    id: 'devin',
+    displayName: 'Devin CLI (SWE-2.1)',
+    binaryName: 'devin',
+    kind: 'cli',
+    docsUrl: 'https://docs.devin.ai',
+    installHint: {
+      win32: 'irm https://static.devin.ai/cli/setup.ps1 | iex',
+      darwin: 'brew install --cask devin-cli',
+      linux: 'curl -fsSL https://cli.devin.ai/install.sh | bash',
+    },
+    loginHint: {
+      win32: 'devin auth login (или задайте переменную среды DEVIN_API_KEY)',
+      darwin: 'devin auth login (или задайте переменную среды DEVIN_API_KEY)',
+      linux: 'devin auth login (или задайте переменную среды DEVIN_API_KEY)',
+    },
+    accessHints: {
+      read: 'Режим normal: чтение проекта и анализ без автоматической записи файлов.',
+      write: 'Режим accept-edits: правки файлов применяются внутри папки проекта в рамках правил Devin CLI.',
+    },
+  }),
 });
 
 function getMeta(id: Executor): ProviderMeta {

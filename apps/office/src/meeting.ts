@@ -39,11 +39,11 @@ const MIN_ITERATIONS = 1;
 const MAX_ITERATIONS = 5;
 const DEFAULT_ITERATIONS = 3;
 
-const RUN_STATUS_LABEL: Record<Collaboration['status'], string> = {
-  running: 'В работе', stopping: 'Остановка', done: 'Готово', failed: 'Ошибка', stopped: 'Остановлен',
+const RUN_STATUS_LABEL: Record<TeamRun['status'], string> = {
+  running: 'В работе', stopping: 'Остановка', awaiting_approval: 'Ждёт одобрения', done: 'Готово', failed: 'Ошибка', stopped: 'Остановлен',
 };
-const RUN_STATUS_CHIP: Record<Collaboration['status'], string> = {
-  running: 'running', stopping: 'cancelling', done: 'done', failed: 'failed', stopped: 'cancelled',
+const RUN_STATUS_CHIP: Record<TeamRun['status'], string> = {
+  running: 'running', stopping: 'cancelling', awaiting_approval: 'cancelling', done: 'done', failed: 'failed', stopped: 'cancelled',
 };
 const STEP_STATUS_LABEL: Record<CollabTurn['status'], string> = {
   waiting: 'Ожидает', running: 'Выполняется', done: 'Завершён', failed: 'Ошибка', cancelled: 'Отменён', skipped: 'Пропущен',
@@ -57,6 +57,7 @@ const COLLAB_ROLE_LABEL: Record<CollabTurn['role'], string> = {
 const VERDICT_LABEL: Record<Verdict, string> = { APPROVED: 'Одобрено', NEEDS_REVISION: 'Нужны правки' };
 
 const TOPOLOGY_META: Record<Topology, { name: string; desc: string; icon: IconName }> = {
+  orchestrator: { name: 'Кросс-ИИ оркестратор', desc: 'Разные модели для плана, кода и проверки с паузой подтверждения.', icon: 'sliders' },
   sequential: { name: 'Последовательный', desc: 'Этапы идут по очереди и передают результат дальше.', icon: 'chevronRight' },
   'critic-loop': { name: 'Цикл с проверкой', desc: 'Исполнитель и критик работают до одобрения или лимита.', icon: 'retry' },
   council: { name: 'Консилиум', desc: 'Несколько мнений независимо, затем общий итог.', icon: 'team' },

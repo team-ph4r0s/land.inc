@@ -28,6 +28,7 @@ const PROVIDER_BINARY_RE: Record<Executor, RegExp> = {
   antigravity: /^(agy|antigravity-cli|node)/i,
   gemini: /^(gemini|node)/i,
   ollama: /^(ollama)/i,
+  devin: /^(devin|node)/i,
 };
 const BLOCKED_METADATA_HOSTS = new Set([
   '169.254.169.254',
@@ -37,7 +38,7 @@ const BLOCKED_METADATA_HOSTS = new Set([
   'fd00:ec2::254',
 ]);
 const VALID_BACKUP_VERSIONS = new Set(['1.5', '2.0']);
-const VALID_TOPOLOGIES = ['sequential', 'critic-loop', 'council', 'manager'];
+const VALID_TOPOLOGIES = ['sequential', 'critic-loop', 'council', 'manager', 'orchestrator'];
 const VALID_STEP_KINDS = ['worker', 'critic', 'fixer', 'synthesizer', 'manager'];
 const VALID_PRODUCES = [
   'ArchitectureSpec', 'ImplementationDiff', 'VerificationReport', 'SecurityAudit',
@@ -95,6 +96,8 @@ const providerBaseUrl: Rule = (value) => {
   return !isBlockedMetadataHost(parsed.hostname);
 };
 
+const nullableBudgetInt = (max: number): Rule => (v) => v === null || integer(v, 0, max);
+
 const rules: Rules = {
   general: {
     theme: oneOf('system', 'dark', 'light'),
@@ -113,6 +116,21 @@ const rules: Rules = {
   mcp: { enabled: Object.fromEntries(MCP_IDS.map((id) => [id, bool])), compactThresholdChars: (v) => integer(v, 1, 2_000_000) },
   teams: { maxConcurrentTasks: (v) => integer(v, 1, 8), artifactsDir: path, autosaveDrafts: bool, captureLimitChars: (v) => integer(v, 200_000, 2_000_000) },
   security: { shieldEnabled: bool },
+  orchestration: {
+    policy: oneOf('safe', 'balanced', 'custom'),
+    maxConcurrentPerProvider: (v) => integer(v, 1, 4),
+    minStepDelayMs: (v) => integer(v, 0, 30_000),
+    stopOnRateLimit: bool,
+    pauseBeforeWrite: bool,
+    maxStepsPerRun: (v) => integer(v, 2, 12),
+    defaultCooldownSec: (v) => integer(v, 15, 3_600),
+    softBudgets: Object.fromEntries(
+      EXECUTOR_IDS.map((id) => [id, {
+        hourlyRequests: nullableBudgetInt(10_000),
+        dailyRequests: nullableBudgetInt(100_000),
+      }]),
+    ),
+  },
 };
 
 function merge(base: object, input: unknown, schema: Rules, parent = ''): object {

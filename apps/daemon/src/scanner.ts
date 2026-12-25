@@ -221,6 +221,7 @@ export const SPECS: Record<Executor, Spec> = {
   antigravity: { name: 'agy', names: ['agy', 'agy.exe', 'agy.cmd', 'agy.bat'], packages: ['agy', '@google/agy', '@google/antigravity'] },
   gemini: { name: 'gemini', names: ['gemini', 'gemini.exe', 'gemini.cmd', 'gemini.bat'], packages: ['@google/gemini-cli'] },
   ollama: { name: 'ollama', names: ['ollama', 'ollama.exe'], packages: [] },
+  devin: { name: 'devin', names: ['devin', 'devin.exe', 'devin.cmd', 'devin.bat'], packages: [] },
 };
 
 /** A folder to look in: `depth` 0 checks only the folder itself. */

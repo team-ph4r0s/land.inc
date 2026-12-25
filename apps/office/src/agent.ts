@@ -14,6 +14,7 @@ export const SOURCE_COLOR: Record<AgentState['source'], number> = {
   antigravity: 0x4285f4,
   gemini: 0x3b7dd8,
   ollama: 0x3d8b6c,
+  devin: 0x2a5c6b,
   demo: 0x7c6ff0,
 };
 

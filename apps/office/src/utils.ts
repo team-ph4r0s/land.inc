@@ -228,6 +228,15 @@ export const PROVIDER_META: Record<Executor, ProviderMeta> = {
       linux: 'Терминал: curl -fsSL https://ollama.com/install.sh | sh, затем загрузите модель через ollama pull.',
     },
   },
+  devin: {
+    label: 'Devin CLI (SWE-2.1)',
+    short: 'Devin',
+    installHint: {
+      windows: 'PowerShell: irm https://static.devin.ai/cli/setup.ps1 | iex, затем выполните devin auth login.',
+      macos: 'Терминал: brew install --cask devin-cli, затем выполните devin auth login.',
+      linux: 'Терминал: curl -fsSL https://cli.devin.ai/install.sh | bash, затем выполните devin auth login.',
+    },
+  },
 };
 
 export function providerLabel(id: Executor): string {

@@ -1,4 +1,13 @@
-import type { AdvancedSettings, Executor as ExecutorId, ModelOption, ProviderAuthState, Task } from '@land/protocol';
+import type {
+  AdvancedSettings,
+  Executor as ExecutorId,
+  ModelOption,
+  ProviderAuthMode,
+  ProviderAuthState,
+  RateLimitWindow,
+  Task,
+  TaskUsage,
+} from '@land/protocol';
 
 /** What to start: the CLI itself, or e.g. `node fake-cli.mjs` in tests. */
 export interface Command {
@@ -16,6 +25,7 @@ export interface ExecutorStatus {
 
 export interface AuthCheckResult {
   state: ProviderAuthState;
+  authMode?: ProviderAuthMode;
   detail?: string;
 }
 
@@ -25,6 +35,14 @@ export interface RunResult {
   text?: string;
   /** The CLI lost its sign-in: the board drops its cached status. */
   signedOut?: boolean;
+  /** The provider rejected the run with a rate-limit or quota error (429). */
+  rateLimited?: boolean;
+  /** Suggested cooldown duration extracted from CLI error text, in milliseconds. */
+  retryAfterMs?: number;
+  /** Passive token/cost usage emitted by the official CLI during this run. */
+  usage?: TaskUsage;
+  /** Passive rate-limit windows emitted by the official CLI during this run. */
+  rateLimitWindows?: RateLimitWindow[];
 }
 
 /** Reads one run's output as it streams in. */

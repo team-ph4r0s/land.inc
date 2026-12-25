@@ -1,6 +1,6 @@
 // Shared contract between land-daemon and the office client.
 
-export type Source = 'claude' | 'codex' | 'antigravity' | 'gemini' | 'ollama' | 'demo';
+export type Source = 'claude' | 'codex' | 'antigravity' | 'gemini' | 'ollama' | 'devin' | 'demo';
 
 /** What the agent is doing right now; each activity maps to a zone of the office. */
 export type Activity =
@@ -50,9 +50,9 @@ export interface LogEntry {
   text: string;
 }
 
-export type Executor = 'claude' | 'codex' | 'antigravity' | 'gemini' | 'ollama';
+export type Executor = 'claude' | 'codex' | 'antigravity' | 'gemini' | 'ollama' | 'devin';
 
-export const EXECUTOR_IDS: Executor[] = ['claude', 'codex', 'antigravity', 'gemini', 'ollama'];
+export const EXECUTOR_IDS: Executor[] = ['claude', 'codex', 'antigravity', 'gemini', 'ollama', 'devin'];
 
 /** read: may look but not change anything; write: may edit files inside the project folder. */
 export type Access = 'read' | 'write';
@@ -99,6 +99,10 @@ export interface Task {
   resultTruncated?: boolean;
   /** Current streaming phase or status hint reported by the runner. */
   streamStatus?: string;
+  /** Passive token/cost/duration usage reported by the provider for this task. */
+  usage?: TaskUsage;
+  /** True when the provider rejected this run with a rate-limit or quota error. */
+  rateLimited?: boolean;
   /** Warnings reported while starting or verifying MCP helpers for this run. */
   mcpWarnings?: string[];
   /** True while the task is waiting in the concurrency queue before launch. */
@@ -262,7 +266,7 @@ export const DAEMON_PORT = 4317;
 
 export interface ModelInfo {
   /** Character the office draws for this model. */
-  kind: 'opus' | 'sonnet' | 'haiku' | 'fable' | 'claude' | 'sol' | 'terra' | 'luna' | 'astra' | 'reviewer' | 'codex' | 'antigravity' | 'gemini' | 'ollama' | 'demo';
+  kind: 'opus' | 'sonnet' | 'haiku' | 'fable' | 'claude' | 'sol' | 'terra' | 'luna' | 'astra' | 'reviewer' | 'codex' | 'antigravity' | 'gemini' | 'ollama' | 'devin' | 'demo';
   /** Human name, e.g. "Sonnet 5.5" or "GPT-6.1 Terra". */
   label: string;
 }
@@ -281,6 +285,18 @@ function formatOllamaLabel(model?: string): string {
   const trimmed = (model ?? '').trim();
   if (!trimmed) return 'Ollama';
   return trimmed.endsWith(':latest') ? trimmed.slice(0, -':latest'.length) || 'Ollama' : trimmed;
+}
+
+function formatDevinLabel(model?: string): string {
+  const raw = (model ?? '').trim();
+  const m = raw.toLowerCase();
+  if (!m) return 'Devin';
+  if (m === 'swe-2.1') return 'SWE-2.1';
+  if (m === 'swe-2.1-max') return 'SWE-2.1 Max';
+  if (m === 'swe-2.1-ultrafast') return 'SWE-2.1 Ultrafast';
+  if (m === 'swe-2.1-cyber') return 'SWE-2.1 Cyber';
+  if (m === 'swe2' || m === 'swe') return 'SWE-2';
+  return raw;
 }
 
 /**
@@ -310,6 +326,7 @@ export function describeModel(source: Source, model?: string): ModelInfo {
   if (source === 'antigravity') return { kind: 'antigravity', label: model || 'Antigravity' };
   if (source === 'gemini') return { kind: 'gemini', label: formatGeminiLabel(model ?? '') };
   if (source === 'ollama') return { kind: 'ollama', label: formatOllamaLabel(model) };
+  if (source === 'devin') return { kind: 'devin', label: formatDevinLabel(model) };
   if (source === 'claude') return { kind: 'claude', label: model || 'Claude' };
   return { kind: 'codex', label: model || 'Codex' };
 }
@@ -384,6 +401,7 @@ export const ALLOWED_CLI_FLAGS: Record<Executor, string[]> = {
   antigravity: ['--verbose', '--no-color'],
   gemini: ['--debug'],
   ollama: [],
+  devin: ['--sandbox', '--verbose'],
 };
 
 export type McpId = 'markitdown' | 'context-budget' | 'strategic-compact' | 'agentic-shield';
@@ -427,7 +445,7 @@ export type AgentProfileDraft = Omit<AgentProfile, 'id' | 'createdAt' | 'updated
 
 // ── Teams (Переговорка 1.5) ──
 
-export type Topology = 'sequential' | 'critic-loop' | 'council' | 'manager';
+export type Topology = 'sequential' | 'critic-loop' | 'council' | 'manager' | 'orchestrator';
 
 export type ArtifactKind =
   | 'ArchitectureSpec' | 'ImplementationDiff' | 'VerificationReport' | 'SecurityAudit'
@@ -495,7 +513,11 @@ export interface TeamRun {
   iteration: number;
   /** Step currently running (or the failed one). */
   current?: number;
-  status: 'running' | 'stopping' | 'done' | 'failed' | 'stopped';
+  status: 'running' | 'stopping' | 'awaiting_approval' | 'done' | 'failed' | 'stopped';
+  /** Step index paused waiting for explicit user confirmation before writing files. */
+  awaitingApprovalStep?: number;
+  /** Optional note entered by the user when approving the gated step. */
+  approvalNote?: string;
   createdAt: number;
   finishedAt?: number;
   result?: string;
@@ -524,6 +546,79 @@ export interface WorkflowPreset {
 
 // ── Settings (Настройки 1.5) ──
 
+export type ProviderAuthMode = 'subscription-cli' | 'api-key' | 'local' | 'unknown';
+export type LimitSource = 'cli-live' | 'local-session' | 'unlimited' | 'unavailable';
+
+export interface RateLimitWindow {
+  id: string;
+  label: string;
+  usedPercent?: number;
+  used?: number;
+  limit?: number;
+  unit?: 'requests' | 'tokens' | 'credits' | 'percent';
+  resetsAt?: number;
+  source: LimitSource;
+}
+
+export interface TaskUsage {
+  inputTokens?: number;
+  outputTokens?: number;
+  cachedTokens?: number;
+  costUsd?: number;
+  durationMs?: number;
+}
+
+export interface ModelUsageEntry {
+  executor: Executor;
+  model: string;
+  requestsSession: number;
+  requestsHour: number;
+  requestsDay: number;
+  inputTokens: number;
+  outputTokens: number;
+  cachedTokens?: number;
+  costUsd?: number;
+  lastUsedAt?: number;
+  lastError?: string;
+  rateLimitedUntil?: number;
+  windows: RateLimitWindow[];
+}
+
+export interface ProviderQuotaSnapshot {
+  executor: Executor;
+  authMode: ProviderAuthMode;
+  status: 'ok' | 'near-limit' | 'cooldown' | 'unlimited' | 'unknown';
+  source: LimitSource;
+  cooldownUntil?: number;
+  cooldownReason?: string;
+  requestsHour: number;
+  requestsDay: number;
+  inputTokensDay: number;
+  outputTokensDay: number;
+  windows: RateLimitWindow[];
+  models: ModelUsageEntry[];
+  updatedAt: number;
+  note?: string;
+}
+
+export type OrchestrationPolicyPreset = 'safe' | 'balanced' | 'custom';
+
+export interface ProviderSoftBudget {
+  hourlyRequests?: number;
+  dailyRequests?: number;
+}
+
+export interface OrchestrationSettings {
+  policy: OrchestrationPolicyPreset;
+  maxConcurrentPerProvider: number;
+  minStepDelayMs: number;
+  stopOnRateLimit: boolean;
+  pauseBeforeWrite: boolean;
+  maxStepsPerRun: number;
+  defaultCooldownSec: number;
+  softBudgets: Partial<Record<Executor, ProviderSoftBudget>>;
+}
+
 export interface LandSettings {
   general: {
     theme: 'system' | 'dark' | 'light';
@@ -541,14 +636,27 @@ export interface LandSettings {
   mcp: { enabled: Record<McpId, boolean>; compactThresholdChars: number };
   teams: { maxConcurrentTasks: number; artifactsDir: string; autosaveDrafts: boolean; captureLimitChars: number };
   security: { shieldEnabled: boolean };
+  orchestration: OrchestrationSettings;
 }
+
+export const DEFAULT_ORCHESTRATION: OrchestrationSettings = {
+  policy: 'safe',
+  maxConcurrentPerProvider: 1,
+  minStepDelayMs: 3_000,
+  stopOnRateLimit: true,
+  pauseBeforeWrite: true,
+  maxStepsPerRun: 8,
+  defaultCooldownSec: 60,
+  softBudgets: {},
+};
 
 export const DEFAULT_SETTINGS: LandSettings = {
   general: { theme: 'system', uiScale: 1, fps: 60, backgroundPowerSave: true, residents: 'on', soundOnFinish: false, browserNotifications: false },
-  providers: { claude: {}, codex: {}, antigravity: {}, gemini: {}, ollama: { baseUrl: 'http://127.0.0.1:11434' } },
+  providers: { claude: {}, codex: {}, antigravity: {}, gemini: {}, ollama: { baseUrl: 'http://127.0.0.1:11434' }, devin: {} },
   mcp: { enabled: { markitdown: true, 'context-budget': true, 'strategic-compact': true, 'agentic-shield': true }, compactThresholdChars: 300_000 },
   teams: { maxConcurrentTasks: 3, artifactsDir: '', autosaveDrafts: true, captureLimitChars: 400_000 },
   security: { shieldEnabled: true },
+  orchestration: { ...DEFAULT_ORCHESTRATION, softBudgets: {} },
 };
 
 export type ProviderAuthState = 'authenticated' | 'unauthenticated' | 'unknown';
@@ -561,6 +669,7 @@ export interface ProviderInfo {
   version?: string;
   note?: string;
   auth?: ProviderAuthState;
+  authMode?: ProviderAuthMode;
   authDetail?: string;
   capabilities?: string[];
 }
@@ -646,10 +755,14 @@ export type ClientMessage15 =
 export type ServerMessage20 =
   | { type: 'task:result'; requestId: string; taskId: string; text?: string; error?: string }
   | { type: 'pong'; ts: number }
-  | { type: 'task:stream:status'; taskId: string; status: string };
+  | { type: 'task:stream:status'; taskId: string; status: string }
+  | { type: 'quotas'; quotas: ProviderQuotaSnapshot[] };
 
 export type ClientMessage20 =
   | { type: 'task.result.get'; requestId: string; taskId: string }
   | { type: 'ping'; ts: number }
   | { type: 'onboarding.complete'; requestId?: string }
-  | { type: 'agents.import'; agent: AgentProfileDraft; requestId?: string };
+  | { type: 'agents.import'; agent: AgentProfileDraft; requestId?: string }
+  | { type: 'team.approve'; id: string; note?: string; requestId?: string }
+  | { type: 'quotas.refresh' }
+  | { type: 'quotas.reset'; executor?: Executor; requestId?: string };

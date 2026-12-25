@@ -65,6 +65,7 @@ const SYNTHETIC_PROVIDER_PATHS: Readonly<Record<ProviderInfo['executor'], string
   antigravity: 'demo://antigravity',
   gemini: 'demo://gemini',
   ollama: 'http://127.0.0.1:11434',
+  devin: 'demo://devin',
 };
 const SYNTHETIC_LAND_HOME = 'demo://land-home';
 const SYNTHETIC_PYTHON_PATH = 'demo://python3';

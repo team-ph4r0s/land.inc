@@ -64,6 +64,10 @@ const SETUP_META: Record<Executor, { url: string; versionCmd: string }> = {
     url: 'https://ollama.com/download',
     versionCmd: 'ollama --version',
   },
+  devin: {
+    url: 'https://docs.devin.ai',
+    versionCmd: 'devin --version',
+  },
 };
 
 const ACCESS_HINT: Record<Executor, Record<Access, string>> = {
@@ -86,6 +90,10 @@ const ACCESS_HINT: Record<Executor, Record<Access, string>> = {
   ollama: {
     read: 'Локальная модель отвечает текстом без прямого доступа к файлам.',
     write: 'Правки применяются только если выбранная локальная модель поддерживает инструменты.',
+  },
+  devin: {
+    read: 'Режим normal: чтение проекта и анализ без автоматических правок.',
+    write: 'Режим accept-edits: правки файлов внутри папки проекта.',
   },
 };
 
