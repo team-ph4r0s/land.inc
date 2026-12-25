@@ -20,7 +20,7 @@ import { openAgentConstructor } from './agent-constructor';
 import { icon, type IconName } from './icons';
 import { store } from './store';
 import { esc, showModal, showToast } from './ui-kit';
-import { downloadBlob, providerLabel, providerShort, randomId } from './utils';
+import { downloadBlob, formatCountdown, providerLabel, providerShort, randomId } from './utils';
 
 export type Tab = 'office' | 'tasks' | 'team' | 'dns' | 'settings' | 'updates';
 
@@ -189,6 +189,14 @@ function renderAgentStatusBadge(agentId: string, states: Map<string, AgentState>
   return `<span class="badge badge-info">${esc(ACTIVITY_LABEL[active.activity])}</span>`;
 }
 
+function renderCooldownBadge(executor: Executor): string {
+  const snap = store.getProviderQuota(executor);
+  if (!snap || typeof snap.cooldownUntil !== 'number') return '';
+  const now = Date.now();
+  if (snap.cooldownUntil <= now) return '';
+  return `<span class="badge failed">${icon('pause', 11)}<span>Пауза ${esc(formatCountdown(snap.cooldownUntil, now))}</span></span>`;
+}
+
 function renderProfileCard(
   agent: AgentProfile,
   states: Map<string, AgentState>,
@@ -214,6 +222,7 @@ function renderProfileCard(
             <span class="provider-tag ${esc(ex)}" data-provider="${esc(ex)}">${esc(providerShort(ex))}</span>
             <span class="badge model">${esc(modelBadgeText)}</span>
             <span class="badge mcp">${agent.mcp.length}/${MCP_IDS.length} MCP</span>
+            ${renderCooldownBadge(ex)}
             ${renderAgentStatusBadge(agent.id, states)}
           </div>
         </div>
@@ -362,8 +371,10 @@ export class Sidebar {
   private send?: (m: ClientMessage) => boolean;
   private last?: [Map<string, AgentState>, Map<string, LogEntry[]>, string | undefined];
   private expandedBackstories = new Set<string>();
+  private employeeFilter: Executor | 'all' = 'all';
   private painted = new WeakMap<HTMLElement, string>();
   private unsubAgents: () => void;
+  private unsubQuotas: () => void;
   private tickTimer: number;
 
   constructor(
@@ -419,6 +430,9 @@ export class Sidebar {
 
     this.unsubAgents = store.on('agents', () => {
       this.updateAgents();
+    });
+    this.unsubQuotas = store.on('quotas', () => {
+      if (this.tab === 'office' && !this.activeDrawer) this.updateAgents();
     });
 
     this.tickTimer = window.setInterval(() => {
@@ -670,14 +684,29 @@ export class Sidebar {
     this.updateHead();
 
     const profiles = store.agents;
+    const presentExecutors = [...new Set(profiles.map((a) => a.executor))].filter((ex) => EXECUTOR_SET.has(ex));
+    if (this.employeeFilter !== 'all' && !presentExecutors.includes(this.employeeFilter)) {
+      this.employeeFilter = 'all';
+    }
+    const filterChipsHtml = profiles.length > 3 && presentExecutors.length > 1
+      ? `<div class="chips-row" role="group" aria-label="Фильтр сотрудников по провайдеру">
+          <button type="button" class="role-chip" data-emp-filter="all" aria-pressed="${this.employeeFilter === 'all'}">Все (${profiles.length})</button>
+          ${presentExecutors.map((ex) => `<button type="button" class="role-chip" data-emp-filter="${esc(ex)}" aria-pressed="${this.employeeFilter === ex}">${esc(providerShort(ex))}</button>`).join('')}
+        </div>`
+      : '';
+    const visibleProfiles = this.employeeFilter === 'all'
+      ? profiles
+      : profiles.filter((agent) => agent.executor === this.employeeFilter);
     const cardsHtml =
-      profiles.length > 0
-        ? `<div class="tasks">${profiles
+      visibleProfiles.length > 0
+        ? `<div class="tasks">${visibleProfiles
             .map((agent) =>
               renderProfileCard(agent, states, this.expandedBackstories.has(agent.id)),
             )
             .join('')}</div>`
-        : `
+        : profiles.length > 0
+          ? '<div class="empty note employees-empty">Нет сотрудников для выбранного провайдера.</div>'
+          : `
           <div class="empty note employees-empty">
             Сотрудников пока нет. Создайте нового специалиста или импортируйте готовый профиль в формате JSON.
           </div>
@@ -692,6 +721,7 @@ export class Sidebar {
             <button type="button" class="btn primary small" data-act="create-agent">${icon('plus', 14)}<span>Создать сотрудника</span></button>
           </div>
         </div>
+        ${filterChipsHtml}
         ${cardsHtml}
       </div>
     `;
@@ -898,6 +928,16 @@ export class Sidebar {
   private handleOfficeClick(e: MouseEvent): void {
     const target = e.target as HTMLElement;
 
+    const filterBtn = target.closest<HTMLButtonElement>('[data-emp-filter]');
+    if (filterBtn) {
+      const val = filterBtn.dataset.empFilter;
+      if (val === 'all' || (val && EXECUTOR_SET.has(val))) {
+        this.employeeFilter = val === 'all' ? 'all' : (val as Executor);
+        if (this.last) this.render(...this.last);
+      }
+      return;
+    }
+
     if (target.closest('[data-act="create-agent"]')) {
       if (this.send) openAgentConstructor({ send: this.send });
       return;
@@ -1080,6 +1120,7 @@ export class Sidebar {
     this.drawerBackdrop.removeEventListener('keydown', this.handleDrawerEscape, true);
     document.removeEventListener('keydown', this.handleDocumentKeydown);
     this.unsubAgents();
+    this.unsubQuotas();
     this.drawerBackdrop.remove();
   }
 }

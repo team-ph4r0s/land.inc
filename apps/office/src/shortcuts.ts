@@ -12,6 +12,7 @@ export interface ShortcutsOptions {
   readonly onTab: (tab: ShortcutTab) => void;
   readonly onNewTask: () => void;
   readonly onOpenSettings: () => void;
+  readonly onToggleLimits?: () => void;
   readonly onEscape: () => void;
   readonly triggerEl?: HTMLElement | null;
 }
@@ -41,6 +42,7 @@ const SHORTCUT_ENTRIES: readonly ShortcutEntry[] = [
   { key: '2', description: 'Раздел «Команда»' },
   { key: '3', description: 'Раздел «Сотрудники»' },
   { key: 'N', description: 'Новая задача' },
+  { key: 'L', description: 'Открыть лимиты и квоты' },
   { key: ',', description: 'Открыть настройки' },
   { key: '?', description: 'Показать горячие клавиши' },
   { key: 'Esc', description: 'Закрыть панель или окно' },
@@ -100,6 +102,11 @@ function isNewTaskShortcut(event: KeyboardEvent): boolean {
   return event.key.toLowerCase() === 'n' || event.code === 'KeyN';
 }
 
+function isLimitsShortcut(event: KeyboardEvent): boolean {
+  if (event.shiftKey) return false;
+  return event.key.toLowerCase() === 'l' || event.code === 'KeyL';
+}
+
 function isSettingsShortcut(event: KeyboardEvent): boolean {
   return event.key === ',' || (event.code === 'Comma' && !event.shiftKey);
 }
@@ -157,6 +164,12 @@ export function mountShortcuts(options: ShortcutsOptions): ShortcutsController {
     if (isNewTaskShortcut(event)) {
       event.preventDefault();
       options.onNewTask();
+      return;
+    }
+
+    if (options.onToggleLimits && isLimitsShortcut(event)) {
+      event.preventDefault();
+      options.onToggleLimits();
       return;
     }
 

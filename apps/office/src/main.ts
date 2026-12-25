@@ -489,6 +489,7 @@ const shortcuts = mountShortcuts({
   onTab: (tab) => sidebar.show(tab),
   onNewTask: () => sidebar.openNewTask(),
   onOpenSettings: () => sidebar.show('settings'),
+  onToggleLimits: () => limitsMenu.toggle(),
   onEscape: () => {
     mcpMenu.close?.();
     limitsMenu.close?.();

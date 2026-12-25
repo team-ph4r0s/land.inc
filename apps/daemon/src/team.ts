@@ -426,8 +426,9 @@ export function createTeamRunner(board: RunnerBoard, options: RunnerOptions = {}
   function checkShape(topology: Topology, steps: TeamStepSpec[]) {
     if (!VALID_TOPOLOGIES.has(topology)) throw new Error('Неизвестный режим команды');
     if (!Array.isArray(steps) || !steps.length) throw new Error('Добавьте хотя бы один шаг');
-    if (steps.length > MAX_STEPS) throw new Error(`В команде не больше ${MAX_STEPS} шагов`);
-    if (topology === 'manager' && steps.length >= MAX_STEPS) throw new Error(`Тимлид: не больше ${MAX_STEPS - 1} шагов (итоговый шаг сборки добавляется автоматически, лимит ${MAX_STEPS})`);
+    const maxSteps = options.settings ? getPolicy().maxStepsPerRun : MAX_STEPS;
+    if (steps.length > maxSteps) throw new Error(`В команде не больше ${maxSteps} шагов`);
+    if (topology === 'manager' && steps.length >= maxSteps) throw new Error(`Тимлид: не больше ${maxSteps - 1} шагов (итоговый шаг сборки добавляется автоматически, лимит ${maxSteps})`);
     if (topology === 'critic-loop' && (steps[0]?.kind !== 'worker' || !steps.some((s) => s.kind === 'critic'))) throw new Error('Цикл рецензирования: первым идёт автор, нужен критик');
     if (topology === 'council' && (steps.at(-1)?.kind !== 'synthesizer' || steps.length < 3)) throw new Error('Консилиум: нужно минимум два участника и синтезатор последним шагом');
     if (topology === 'manager' && (steps[0]?.kind !== 'manager' || steps.length < 2)) throw new Error('Тимлид: первым шагом идёт тимлид, нужен хотя бы один специалист');

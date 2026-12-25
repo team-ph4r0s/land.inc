@@ -18,6 +18,9 @@ import {
   detectOs,
   esc,
   formatBytes,
+  formatCountdown,
+  formatDuration,
+  formatTokens,
   osShortcutHint,
   providerLabel,
   providerShort,
@@ -243,6 +246,26 @@ test('formatBytes formats zero, negative, non-finite and binary units in Russian
   assert.equal(formatBytes(3 * 1024 ** 4), '3 ТБ');
 });
 
+test('formatTokens, formatDuration and formatCountdown format limits cleanly', () => {
+  assert.equal(formatTokens(undefined), '0');
+  assert.equal(formatTokens(0), '0');
+  assert.equal(formatTokens(850), '850');
+  assert.equal(formatTokens(1_250), '1.3k');
+  assert.equal(formatTokens(12_400), '12k');
+  assert.equal(formatTokens(1_500_000), '1.5M');
+
+  assert.equal(formatDuration(undefined), '');
+  assert.equal(formatDuration(400), '<1 с');
+  assert.equal(formatDuration(14_000), '14 с');
+  assert.equal(formatDuration(125_000), '2 мин 5 с');
+  assert.equal(formatDuration(3_720_000), '1 ч 2 мин');
+
+  const now = 1_000_000;
+  assert.equal(formatCountdown(now - 1000, now), '0 с');
+  assert.equal(formatCountdown(now + 45_000, now), '45 с');
+  assert.equal(formatCountdown(now + 125_000, now), '2 мин 5 с');
+});
+
 test('osShortcutHint adapts modifier label to macOS and non-macOS platforms', () => {
   assert.equal(osShortcutHint('   '), '');
 
@@ -440,7 +463,7 @@ test('isLive reflects only active task statuses', () => {
   assert.equal(isLive(makeTask({ id: 'f', createdAt: 1, status: 'cancelled' })), false);
 });
 
-test('exportConversationToMarkdown covers all 5 providers and notes truncated results', () => {
+test('exportConversationToMarkdown covers all 6 providers and notes truncated results', () => {
   const turns: Task[] = EXECUTOR_IDS.map((executor, idx) =>
     makeTask({
       id: `turn-${idx + 1}`,

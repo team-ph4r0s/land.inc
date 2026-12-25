@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { Collaboration, NewTask, NewTeamRun, Task, TeamRun, TeamStepSpec } from '@land/protocol';
+import type { Collaboration, LandSettings, NewTask, NewTeamRun, Task, TeamRun, TeamStepSpec } from '@land/protocol';
 import { createTeamCoordinator, handoffText, buildPrompt, MAX_PARTICIPANTS, createTeamRunner, parseVerdict, parseAssignments, BUILTIN_PRESETS } from './team.ts';
 
 test('team forwards actual answers in three bounded turns and stops', () => {
@@ -366,16 +366,18 @@ test('a long-running team is never pushed out of the history by newer finished o
 
 // ───────────────────────── 1.5: graph runs ─────────────────────────
 
-function runnerWithStub(opts: { file?: string | null } = {}) {
+function runnerWithStub(opts: { file?: string | null; settings?: () => LandSettings } = {}) {
   const created: (NewTask & { id: string })[] = [];
   const results = new Map<string, string>();
   const cancelled: string[] = [];
   const updates: TeamRun[] = [];
-  const models = (ids: string[]) => ids.map((id) => ({ id, label: id, efforts: ['low', 'high'] }));
+  const models = (ids: string[], efforts = ['low', 'high']) => ids.map((id) => ({ id, label: id, efforts }));
   const config = { executors: {
     claude: { available: true, models: models(['claude-sonnet-4-6', 'claude-opus-4-6']) },
     codex: { available: true, models: models(['gpt-6.1-sol', 'gpt-5.4']) },
     antigravity: { available: true, models: models(['gemini-3.8-flash']) },
+    gemini: { available: true, models: models(['gemini-2.5-pro']) },
+    devin: { available: true, models: models(['swe-2.1'], ['low', 'medium', 'high', 'max']) },
   } };
   const dir = mkdtempSync(join(tmpdir(), 'land-run-'));
   const board = {
@@ -388,7 +390,14 @@ function runnerWithStub(opts: { file?: string | null } = {}) {
     cancel: (id: string) => { cancelled.push(id); },
     fullResult: (id: string) => results.get(id),
   };
-  const runner = createTeamRunner(board, { file: opts.file ?? null, retryBaseMs: 0, onRun: (r) => updates.push(r), artifactsDir: (r) => join(dir, r.id) });
+  const runner = createTeamRunner(board, {
+    file: opts.file ?? null,
+    retryBaseMs: 0,
+    stepDelayMs: 0,
+    onRun: (r) => updates.push(r),
+    artifactsDir: (r) => join(dir, r.id),
+    ...(opts.settings ? { settings: opts.settings } : {}),
+  });
   const finish = (id: string, status: Task['status'], result = '', extra: Partial<Task> = {}) => {
     results.set(id, result);
     const input = created.find((t) => t.id === id)!;
@@ -627,4 +636,67 @@ test('stopping run marks step failed instead of cancelled when cancel leaves orp
   assert.equal(last().steps[0].error, orphanMsg);
   assert.equal(last().status, 'failed');
   assert.match(last().reason ?? '', /Отмена не подтверждена/);
+});
+
+test('orchestrator pauses at awaiting_approval before write step and resumes with approval note', () => {
+  const { runner, created, finish, last } = runnerWithStub();
+  const preset = BUILTIN_PRESETS.at(-1)!;
+  assert.equal(preset.id, 'cross-ai-gemini-swe');
+  assert.equal(preset.topology, 'orchestrator');
+
+  const run = runner.start({
+    prompt: 'Добавить проверку конфигурации',
+    cwd: 'C:/p',
+    topology: 'orchestrator',
+    steps: preset.steps,
+  });
+  assert.equal(created.length, 1);
+  assert.equal(created[0].executor, 'gemini');
+  finish('t1', 'done', 'АРТЕФАКТ: Plan\nПодробный план реализации новой проверки с перечислением модулей.');
+  assert.equal(last().status, 'awaiting_approval');
+  assert.equal(last().awaitingApprovalStep, 1);
+  assert.equal(created.length, 1);
+
+  runner.approve(run.id, 'Не трогай tsconfig.json');
+  assert.equal(created.length, 2);
+  assert.equal(created[1].executor, 'devin');
+  assert.match(created[1].prompt, /Не трогай tsconfig\.json/);
+  finish('t2', 'done', 'АРТЕФАКТ: ImplementationDiff\nИзменён src/config.ts и добавлен тест проверки.');
+  assert.equal(created.length, 3);
+  assert.equal(created[2].executor, 'gemini');
+  finish('t3', 'done', 'АРТЕФАКТ: VerificationReport\nВсе проверки пройдены без замечаний.');
+  assert.equal(last().status, 'done');
+});
+
+test('orchestrator stops immediately with 0 retries on rate-limit 429 and enforces maxStepsPerRun', () => {
+  const settings: LandSettings = {
+    general: { theme: 'system', uiScale: 1, fps: 60, backgroundPowerSave: true, residents: 'on', soundOnFinish: false, browserNotifications: false },
+    providers: { claude: {}, codex: {}, antigravity: {}, gemini: {}, ollama: {}, devin: {} },
+    mcp: { enabled: { markitdown: true, 'context-budget': true, 'strategic-compact': true, 'agentic-shield': true }, compactThresholdChars: 300_000 },
+    teams: { maxConcurrentTasks: 3, artifactsDir: '', autosaveDrafts: true, captureLimitChars: 400_000 },
+    security: { shieldEnabled: true },
+    orchestration: { policy: 'custom', maxConcurrentPerProvider: 1, minStepDelayMs: 0, stopOnRateLimit: true, pauseBeforeWrite: true, maxStepsPerRun: 3, defaultCooldownSec: 60, softBudgets: {} },
+  };
+  const { runner, created, finish, last } = runnerWithStub({ settings: () => settings });
+  const advanced = { temperature: 'strict' as const, contextBudget: { maxInputChars: 19_000, maxOutputChars: 100_000, overflow: 'compact' as const }, retries: 3 as const, timeoutMs: 60_000, allowedPaths: [], ignoredPaths: [], cliFlags: [] };
+  runner.start({ prompt: 'x', cwd: 'C:/p', topology: 'sequential', steps: [step({ executor: 'gemini', kind: 'worker', advanced })] });
+  assert.equal(created.length, 1);
+  finish('t1', 'failed', 'HTTP 429 Too Many Requests');
+  assert.equal(created.length, 1);
+  assert.equal(last().status, 'failed');
+
+  assert.throws(
+    () => runner.start({
+      prompt: 'too many',
+      cwd: 'C:/p',
+      topology: 'sequential',
+      steps: [
+        step({ executor: 'claude', kind: 'worker' }),
+        step({ executor: 'codex', kind: 'worker' }),
+        step({ executor: 'gemini', kind: 'worker' }),
+        step({ executor: 'devin', kind: 'worker' }),
+      ],
+    }),
+    /не больше 3|максимум|лимит/i,
+  );
 });

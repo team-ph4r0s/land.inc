@@ -92,6 +92,7 @@ const PALETTE: readonly { hex: string; label: string; cls: string }[] = [
   { hex: '#a36a14', label: 'Янтарный', cls: 'swatch-amber' },
   { hex: '#a62626', label: 'Багровый', cls: 'swatch-crimson' },
   { hex: '#1d5478', label: 'Синий', cls: 'swatch-navy' },
+  { hex: '#2a5c6b', label: 'Морской', cls: 'swatch-teal' },
   { hex: '#5a4585', label: 'Фиолетовый', cls: 'swatch-violet' },
   { hex: '#4a5550', label: 'Графитовый', cls: 'swatch-slate' },
   { hex: '#4f7a58', label: 'Оливковый', cls: 'swatch-olive' },

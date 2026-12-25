@@ -362,12 +362,12 @@ function createDevinParser(onAgent: (agentId: string) => void, captureLimit: num
 
     const parsedUsage = extractUsage(ev.usage);
     if (parsedUsage) {
-      usage = {
-        inputTokens: parsedUsage.inputTokens ?? usage?.inputTokens,
-        outputTokens: parsedUsage.outputTokens ?? usage?.outputTokens,
-        cachedTokens: parsedUsage.cachedTokens ?? usage?.cachedTokens,
-        costUsd: parsedUsage.costUsd ?? usage?.costUsd,
-      };
+      const merged: TaskUsage = { ...usage };
+      if (parsedUsage.inputTokens !== undefined) merged.inputTokens = parsedUsage.inputTokens;
+      if (parsedUsage.outputTokens !== undefined) merged.outputTokens = parsedUsage.outputTokens;
+      if (parsedUsage.cachedTokens !== undefined) merged.cachedTokens = parsedUsage.cachedTokens;
+      if (parsedUsage.costUsd !== undefined) merged.costUsd = parsedUsage.costUsd;
+      usage = merged;
     }
 
     if (ev.rate_limit) recordWindow(ev.rate_limit);
