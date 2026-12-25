@@ -33,7 +33,7 @@ import { isForbiddenPath, sanitizeWorkspacePath } from './workspace-path.ts';
 
 const DEFAULT_OFFICE_PORT = 5173;
 const API_CSP = "default-src 'none'; frame-ancestors 'none'";
-const APP_CSP = "default-src 'self'; connect-src 'self' ws://127.0.0.1:* ws://localhost:* ws://[::1]:*; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; font-src 'self'; frame-ancestors 'none'; base-uri 'self'";
+const APP_CSP = "default-src 'self'; connect-src 'self' ws://127.0.0.1:* ws://localhost:*; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; font-src 'self'; frame-ancestors 'none'; base-uri 'self'";
 const WS_SUBPROTOCOL = 'land.v1';
 const WS_TOKEN_PREFIX = 'land-token.';
 const HEARTBEAT_INTERVAL_MS = 25_000;

@@ -68,9 +68,13 @@
 | --- | --- |
 | ![Запуск командного конвейера](docs/screenshots/team-pipeline.png) | ![Конструктор сотрудников](docs/screenshots/employees-constructor.png) |
 
-| Настройки и сканер CLI | Мастер первого запуска |
+| Настройки и сканер CLI | Лимиты и квоты моделей |
 | --- | --- |
-| ![Настройки и сканер CLI](docs/screenshots/settings-scanner.png) | ![Первоначальная настройка](docs/screenshots/onboarding-setup.png) |
+| ![Настройки и сканер CLI](docs/screenshots/settings-scanner.png) | ![Лимиты и квоты моделей](docs/screenshots/limits-orchestrator.png) |
+
+| Мастер первого запуска |
+| --- |
+| ![Первоначальная настройка](docs/screenshots/onboarding-setup.png) |
 
 ## Примеры работы
 

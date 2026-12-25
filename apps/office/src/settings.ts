@@ -132,7 +132,9 @@ const MCP_META: Record<McpId, { name: string; desc: string }> = {
 };
 
 const CAPABILITY_LABEL: Record<string, string> = {
+  stream: 'Потоковый вывод',
   streaming: 'Потоковый вывод',
+  cli: 'CLI',
   resume: 'Продолжение сессий',
   'local-http': 'Локальный HTTP',
   'read-only': 'Только чтение',

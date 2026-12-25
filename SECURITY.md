@@ -53,7 +53,7 @@
 В `apps/daemon/src/main.ts` применяются раздельные политики CSP:
 
 - **`API_CSP`** для API-ответов: `default-src 'none'; frame-ancestors 'none'`.
-- **`APP_CSP`** для статической сборки интерфейса: строгие правила `default-src 'self'`, `script-src 'self'`, `connect-src 'self' ws://127.0.0.1:* ws://localhost:* ws://[::1]:*`, `frame-ancestors 'none'`, `base-uri 'self'`.
+- **`APP_CSP`** для статической сборки интерфейса: строгие правила `default-src 'self'`, `script-src 'self'`, `connect-src 'self' ws://127.0.0.1:* ws://localhost:*`, `frame-ancestors 'none'`, `base-uri 'self'`.
 - Дополнительно выставляются заголовки `X-Content-Type-Options: nosniff` и `X-Frame-Options: DENY`.
 
 ### 4. Изоляция рабочих путей (`workspace-path.ts`)
