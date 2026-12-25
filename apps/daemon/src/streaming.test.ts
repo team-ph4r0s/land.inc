@@ -78,11 +78,27 @@ test('eight tasks can stream independent large outputs with a configured capture
   const completed = Promise.all(tasks.map((task) => finished(board, task.id)));
   assert.throws(() => board.create(input(cwd, 'extra')), /не больше 8/);
   const results = await completed;
-  const recovered = new TaskBoard(new Store(), { settings: () => settings, file, executors }).list();
+  const recoveredBoard = new TaskBoard(new Store(), { settings: () => settings, file, executors });
+  const recovered = recoveredBoard.list();
   for (const [n, task] of results.entries()) {
-    assert.equal(recovered.find(({ id }) => id === task.id)?.result, task.result);
+    const persisted = recovered.find(({ id }) => id === task.id);
+    assert.ok(persisted);
     assert.equal(task.status, 'done');
-    assert.match(task.result ?? '', new RegExp('FINISH task-' + n + '$'));
-    assert.ok(task.result && task.result.length >= 299_999 && task.result.length <= 300_000);
+    assert.equal(task.resultTruncated, true);
+    assert.equal(persisted.resultTruncated, true);
+    assert.equal(task.result?.length, 8_000);
+    assert.equal(task.resultPreview, task.result);
+    assert.equal(persisted.result, task.result);
+    assert.equal(persisted.resultPreview, task.resultPreview);
+    assert.equal(persisted.resultSize, task.resultSize);
+    const resultFile = join(cwd, 'results', `${task.id}.txt`);
+    assert.equal(existsSync(resultFile), true);
+    const full = board.fullResult(task.id);
+    assert.ok(full && full.length >= 299_999 && full.length <= 300_000);
+    assert.equal(task.resultSize, full.length);
+    assert.equal(task.resultPreview, full.slice(0, 8_000));
+    assert.match(full, new RegExp('FINISH task-' + n + '$'));
+    assert.equal(recoveredBoard.fullResult(task.id), full);
+    assert.equal(readFileSync(resultFile, 'utf8'), full);
   }
 });

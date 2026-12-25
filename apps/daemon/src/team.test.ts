@@ -16,7 +16,7 @@ test('team forwards actual answers in three bounded turns and stops', () => {
     return { ...input, id: String(created.length), status: 'running', createdAt: 1 } as Task;
   } }, (error) => assert.fail(error), () => {}, { file: null });
   const input: NewTask = { prompt: 'Задача', cwd: 'C:/p', executor: 'claude', model: 'sonnet', access: 'write' };
-  assert.throws(() => coordinator.startTeam(input, { model: 'missing' }), /модель недоступна/);
+  assert.throws(() => coordinator.startTeam(input, { model: '--missing' }), /модель недоступна/);
   assert.throws(() => coordinator.startTeam(input, { model: 'other', effort: 'low' }), /уровень рассуждений/);
   assert.equal(created.length, 0);
   coordinator.startTeam(input, { model: 'other', effort: 'high' });
@@ -58,7 +58,7 @@ test('multiple participants run in order, share prior answers and inherit access
     return { ...input, id: String(created.length), status: 'running', createdAt: 1 } as Task;
   } }, (error) => assert.fail(error), () => {}, { file: null });
   const initial: NewTask = { prompt: 'Общая цель', cwd: 'C:/p', executor: 'claude', model: 'sonnet', access: 'read' };
-  assert.throws(() => coordinator.startTeam(initial, [{ executor: 'codex', model: 'one' }, { executor: 'codex', model: 'missing' }]), /модель недоступна/);
+  assert.throws(() => coordinator.startTeam(initial, [{ executor: 'codex', model: 'one' }, { executor: 'codex', model: 'bad model' }]), /модель недоступна/);
   assert.equal(created.length, 0);
   coordinator.startTeam(initial, [{ executor: 'codex', model: 'one', access: 'write' } as any, { executor: 'codex', model: 'two' }]);
   for (let i = 0; i < 4; i++) coordinator.continueTeam({ ...created[i], id: String(i + 1), result: `ответ ${i + 1}`, status: 'done', createdAt: 1 } as Task);
@@ -118,7 +118,8 @@ test('unavailable selected agents are rejected before any work, without substitu
   const task: NewTask = { prompt: 'x', cwd: 'C:/p', executor: 'codex', model: 'codex', access: 'write' };
   assert.throws(() => coordinator.startTeam(task, [{ executor: 'antigravity', model: 'x' }]), /antigravity: Установите agy/);
   assert.throws(() => coordinator.startTeam(task, [], { executor: 'antigravity', model: 'x' }), /antigravity: Установите agy/);
-  assert.throws(() => coordinator.startTeam({ ...task, model: 'missing' }, [{ executor: 'claude', model: 'sonnet' }]), /codex: выбранная модель недоступна/);
+  assert.throws(() => coordinator.startTeam({ ...task, model: '' }, [{ executor: 'claude', model: 'sonnet' }]), /codex: выбранная модель недоступна/);
+  assert.throws(() => coordinator.startTeam({ ...task, model: '--missing' }, [{ executor: 'claude', model: 'sonnet' }]), /codex: выбранная модель недоступна/);
   assert.equal(created.length, 0);
 });
 
@@ -128,7 +129,7 @@ test('configured planner, author and reviewer run in order with the selected acc
   const config = base.config();
   const coordinator = createTeamCoordinator({ ...base, config: () => ({ ...config, executors: { ...config.executors, antigravity: { available: true, models: [{ id: 'agy', label: 'Agy' }] } } }) }, (e) => assert.fail(e), () => {}, { file: null });
   const task: NewTask = { prompt: 'Почини', cwd: 'C:/p', executor: 'codex', model: 'codex', access: 'write' };
-  assert.throws(() => coordinator.startTeam(task, [{ executor: 'claude', model: 'sonnet' }], { executor: 'antigravity', model: 'missing' }), /модель недоступна/);
+  assert.throws(() => coordinator.startTeam(task, [{ executor: 'claude', model: 'sonnet' }], { executor: 'antigravity', model: '--missing' }), /модель недоступна/);
   assert.equal(created.length, 0);
   const collab = coordinator.startTeam(task, [{ executor: 'claude', model: 'sonnet' }], { executor: 'antigravity', model: 'agy' });
   assert.deepEqual(collab.turns.map((t) => [t.role, t.executor, t.access]), [['planner', 'antigravity', 'read'], ['author', 'codex', 'write'], ['reviewer', 'claude', 'read'], ['finisher', 'codex', 'write']]);
@@ -138,6 +139,19 @@ test('configured planner, author and reviewer run in order with the selected acc
   assert.match(created[1].prompt, /шаг 0/);
   assert.match(created[2].prompt, /шаг 1/);
   assert.equal(coordinator.list()[0].status, 'done');
+});
+
+test('startTeam accepts valid custom model ids with standard efforts', () => {
+  const created: NewTask[] = [];
+  const coordinator = createTeamCoordinator(stub(created), (e) => assert.fail(e), () => {}, { file: null });
+  const task: NewTask = { prompt: 'Проверить кастомную модель', cwd: 'C:/p', executor: 'claude', model: 'sonnet', access: 'read' };
+  assert.throws(() => coordinator.startTeam(task, { model: 'custom-model-v1', effort: 'ultra' }), /уровень рассуждений/);
+  assert.equal(created.length, 0);
+  coordinator.startTeam(task, { model: 'custom-model-v1', effort: 'high' });
+  coordinator.continueTeam({ ...created[0], id: '1', result: 'Первый ответ', status: 'done', createdAt: 1 } as Task);
+  assert.equal(created[1].executor, 'codex');
+  assert.equal(created[1].model, 'custom-model-v1');
+  assert.equal(created[1].effort, 'high');
 });
 
 test('a team has at most three colleagues', () => {

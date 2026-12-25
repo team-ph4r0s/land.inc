@@ -1,10 +1,22 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync, utimesSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
-import { newer, validVersion, githubRepo, prepareRelease, findNpmCli, UpdatesService, run, type Runner } from './updates.ts';
+import {
+  compareVersions,
+  newer,
+  validVersion,
+  validateReleaseUrl,
+  pruneUpdateDirs,
+  githubRepo,
+  prepareRelease,
+  findNpmCli,
+  UpdatesService,
+  run,
+  type Runner,
+} from './updates.ts';
 import type { OfficeRelease } from '@land/protocol';
 
 test('npm discovery supports direct node launches, stale hints, PATH installs and refuses shims', (t) => {
@@ -42,7 +54,24 @@ test('release versions compare numerically and remotes cannot contain credential
   assert.equal(newer('1.10', '1.9'), true);
   assert.equal(newer('2.0', '1.999'), true);
   assert.equal(newer('1.0', '1.0'), false);
-  for (const v of ['1', '1.0.0', '1.00', '01.0', '../1.0']) assert.equal(validVersion(v), false);
+  for (const v of ['1', '1.00', '01.0', '../1.0']) assert.equal(validVersion(v), false);
+  for (const v of ['1.0', '1.0.0', '2.0.0-rc.1']) assert.equal(validVersion(v), true);
+  assert.equal(compareVersions('1.5', '1.5.0'), 0);
+  assert.equal(compareVersions('2.0.0', '1.5'), 1);
+  assert.equal(compareVersions('1.10.0', '1.9.0'), 1);
+  assert.equal(compareVersions('2.0.0-rc.1', '2.0.0'), -1);
+  assert.equal(newer('2.0.0', '1.5'), true);
+  assert.equal(newer('1.10.0', '1.9.0'), true);
+  assert.equal(newer('2.0.0-rc.1', '2.0.0'), false);
+  assert.equal(validateReleaseUrl('https://github.com/example/office/releases/tag/v2.0.0'), 'https://github.com/example/office/releases/tag/v2.0.0');
+  assert.equal(validateReleaseUrl('https://api.github.com/repos/example/office/releases/latest'), 'https://api.github.com/repos/example/office/releases/latest');
+  for (const url of [
+    'http://github.com/example/office/releases/tag/v2.0.0',
+    'https://token@github.com/example/office/releases/tag/v2.0.0',
+    'https://user:pass@github.com/example/office/releases/tag/v2.0.0',
+    'https://evil.example/example/office/releases/tag/v2.0.0',
+    'https://github.com:8443/example/office/releases/tag/v2.0.0',
+  ]) assert.throws(() => validateReleaseUrl(url));
   assert.equal(githubRepo('https://github.com/example/office.git'), 'example/office');
   assert.equal(githubRepo('git@github.com:example/office.git'), 'example/office');
   for (const url of ['https://token@github.com/example/office', 'https://evil.example/example/office', 'file:///tmp/repo']) assert.throws(() => githubRepo(url));
@@ -122,4 +151,63 @@ test('staging a release uses an independent Git checkout and refuses a changed t
     await assert.rejects(prepareRelease(source, base, release, process.execPath, () => {}, runner), /локальные изменения/);
     assert.equal(readFileSync(join(source, 'user.txt'), 'utf8'), 'keep me');
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('pruneUpdateDirs retains recent and protected directories while removing stale ones', (t) => {
+  const base = mkdtempSync(join(tmpdir(), 'land-prune-'));
+  const outside = mkdtempSync(join(tmpdir(), 'land-prune-outside-'));
+  t.after(() => {
+    rmSync(base, { recursive: true, force: true });
+    rmSync(outside, { recursive: true, force: true });
+  });
+  const makeDir = (parent: string, name: string, ageSeconds: number) => {
+    const dir = join(parent, name);
+    mkdirSync(dir, { recursive: true });
+    const time = new Date(Date.now() - ageSeconds * 1000);
+    utimesSync(dir, time, time);
+    return dir;
+  };
+  const versionsDir = join(base, 'versions');
+  const backupsDir = join(base, 'backups');
+  const vNewest = makeDir(versionsDir, '2.0.0-new', 10);
+  const vSecond = makeDir(versionsDir, '1.9.0-mid', 20);
+  const vActive = makeDir(versionsDir, '1.5.0-active', 50);
+  const vPrevious = makeDir(versionsDir, '1.4.0-prev', 60);
+  const vStale = makeDir(versionsDir, '1.0.0-stale', 70);
+  const bNewest = makeDir(backupsDir, 'backup-new', 10);
+  const bProtected = makeDir(backupsDir, 'backup-keep', 50);
+  const bStale = makeDir(backupsDir, 'backup-stale', 70);
+  const vStaleReal = realpathSync(vStale);
+  const bStaleReal = realpathSync(bStale);
+  writeFileSync(join(base, 'active.json'), JSON.stringify({ active: vActive, previous: vPrevious }));
+  const removed = pruneUpdateDirs(base, { keepVersions: 2, keepBackups: 1, protect: [bProtected, outside] });
+  assert.deepEqual(new Set(removed), new Set([vStaleReal, bStaleReal]));
+  for (const kept of [vNewest, vSecond, vActive, vPrevious, bNewest, bProtected, outside]) {
+    assert.equal(existsSync(kept), true);
+  }
+  assert.equal(existsSync(vStale), false);
+  assert.equal(existsSync(bStale), false);
+});
+
+test('UpdatesService watchdog fails stuck updates after watchdogMs', { timeout: 1_000 }, async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'land-watchdog-'));
+  writeFileSync(join(root, 'VERSION'), '1.0');
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const phases: string[] = [];
+  let resolveFailed!: () => void;
+  const failed = new Promise<void>((resolve) => { resolveFailed = resolve; });
+  const service = new UpdatesService(
+    (state) => {
+      phases.push(state.phase);
+      if (state.phase === 'failed') resolveFailed();
+    },
+    () => true,
+    { managed: true, root, watchdogMs: 25 },
+  );
+  t.after(() => service.dispose());
+  service.set({ phase: 'preparing', message: 'Подготовка' });
+  await failed;
+  assert.equal(service.state.phase, 'failed');
+  assert.match(service.state.message, /не ответило/);
+  assert.deepEqual(phases, ['preparing', 'failed']);
 });

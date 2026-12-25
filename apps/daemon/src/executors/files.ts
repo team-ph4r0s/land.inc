@@ -1,10 +1,51 @@
-import { spawnSync, type SpawnSyncOptionsWithStringEncoding, type SpawnSyncReturns } from 'node:child_process';
+import { spawn, spawnSync, type ChildProcess, type SpawnSyncOptionsWithStringEncoding, type SpawnSyncReturns } from 'node:child_process';
 import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { delimiter, dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { stripAnsi } from '../ansi.ts';
+import { killTree } from '../process-supervisor.ts';
 import type { Command } from './types.ts';
 
-/** Small file helpers the executors share for finding their CLI and history. */
+/** Small file and CLI-discovery helpers shared across executors. */
+
+const PROBE_TIMEOUT_MS = 5_000;
+const PROBE_MAX_BUFFER = 128 * 1024;
+const LOGIN_SHELL_TIMEOUT_MS = 2_000;
+const LOGIN_SHELL_MAX_BUFFER = 64 * 1024;
+const SHIM_MAX_BYTES = 16 * 1024;
+const SHEBANG_MAX_BYTES = 128;
+
+const HEAD_CWD_PATTERN = /"cwd"\s*:\s*"((?:\\.|[^"\\])*)"/;
+const VERSION_PATTERN = /(?:^|[^\w.])v?(\d+\.\d+\.\d+(?:[-+][\w.-]+)?)/i;
+const JS_EXT_PATTERN = /\.(?:[cm]?js)$/i;
+const WIN_EXE_PATTERN = /\.(?:exe|com)$/i;
+const SHIM_EXT_PATTERN = /\.(?:cmd|bat|ps1)$/i;
+const NODE_SHEBANG_PATTERN = /^#![ \t]*(?:\/usr\/bin\/env[ \t]+node|\/usr\/bin\/node)(?:[ \t]|$)/;
+const WINDOWS_APPS_PATTERN = /(?:^|[\\/])WindowsApps(?:[\\/]|$)/i;
+const NUMERIC_PATTERN = /^\d+$/;
+
+const SHIM_SCRIPT_PATTERNS = [
+  /"%(?:~dp0|dp0%)[\\/]?([^"%!$`<>|?*;&\r\n\0]+?\.(?:[cm]?js))"/gi,
+  /"\$basedir[\\/]?([^"%!$`<>|?*;&\r\n\0]+?\.(?:[cm]?js))"/gi,
+] as const;
+
+const STRIPPED_ENV_KEYS = new Set(['CLAUDECODE', 'CLAUDE_CODE_ENTRYPOINT']);
+const AGY_PACKAGES = ['agy', '@google/agy', '@google/antigravity'] as const;
+const GEMINI_PACKAGES = ['@google/gemini-cli', 'gemini-cli', 'gemini'] as const;
+const OLLAMA_PACKAGES = ['ollama'] as const;
+
+type VersionProbe = (command: string, args: string[], options: SpawnSyncOptionsWithStringEncoding) => SpawnSyncReturns<string>;
+type CommandProbe = (cmd: Command) => { ok: boolean; version?: string };
+
+export interface FindCliOptions {
+  /** When true and `pathOverride` is non-empty, fail instead of falling back to PATH or standard folders. */
+  strictOverride?: boolean;
+  /** Explicit executable override provided by configuration. */
+  pathOverride?: string;
+}
+
+let cachedLoginShellDirs: string[] = [];
+let loginShellPromise: Promise<string[]> | undefined;
 
 export function safeDir(dir: string): string[] {
   try {
@@ -40,34 +81,18 @@ export function head(path: string, bytes = 64 * 1024): string {
 
 /** The `"cwd":"…"` value in a transcript's first lines. */
 export function headCwd(path: string): string | undefined {
-  const cwd = head(path).match(/"cwd":"((?:\\.|[^"\\])*)"/);
-  return cwd ? JSON.parse(`"${cwd[1]}"`) : undefined;
-}
-
-export function onPath(name: string): string | undefined {
-  return paths(name).find((path) => !blockedWindowsApps(path));
-}
-
-function paths(name: string): string[] {
-  const extensions = process.platform === 'win32' ? ['.exe', '.com', '.cmd', '.bat', ''] : [''];
-  return (process.env.PATH ?? '').split(delimiter).map((dir) => dir.replace(/^"|"$/g, ''))
-    .filter(isAbsolute).flatMap((dir) => extensions.map((extension) => join(dir, name + extension)).filter(existsSync));
+  const match = head(path).match(HEAD_CWD_PATTERN);
+  if (!match) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(`"${match[1]}"`);
+    return typeof parsed === 'string' ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 export function blockedWindowsApps(path: string): boolean {
-  return /(?:^|[\\/])WindowsApps(?:[\\/]|$)/i.test(path);
-}
-
-type VersionProbe = (command: string, args: string[], options: SpawnSyncOptionsWithStringEncoding) => SpawnSyncReturns<string>;
-
-export function verifyExecutableRunnable(cmd: Command, probe: VersionProbe = spawnSync): { ok: boolean; version?: string } {
-  if (blockedWindowsApps(cmd.command) || cmd.args.some(blockedWindowsApps)) return { ok: false };
-  const result = probe(cmd.command, [...cmd.args, '--version'], {
-    encoding: 'utf8', shell: false, windowsHide: true, timeout: 2000, maxBuffer: 128 * 1024,
-  });
-  if (result.error || result.status !== 0) return { ok: false };
-  const output = result.stdout;
-  return { ok: true, version: output?.match(/\b\d+\.\d+\.\d+(?:[-+][\w.-]+)?/)?.[0] };
+  return WINDOWS_APPS_PATTERN.test(path);
 }
 
 function realFile(path: string): string | undefined {
@@ -75,43 +100,409 @@ function realFile(path: string): string | undefined {
     if (blockedWindowsApps(path) || !statSync(path).isFile()) return undefined;
     const real = realpathSync.native(path);
     return blockedWindowsApps(real) ? undefined : real;
-  } catch { return undefined; }
+  } catch {
+    return undefined;
+  }
 }
 
-/** npm shims are never interpreted by a shell. Only their package's declared bin is run. */
+function isRealDir(dir: string): boolean {
+  try {
+    if (blockedWindowsApps(dir) || !statSync(dir).isDirectory()) return false;
+    return !blockedWindowsApps(realpathSync.native(dir));
+  } catch {
+    return false;
+  }
+}
+
+function isInsideDir(root: string, target: string): boolean {
+  const rel = relative(root, target);
+  return rel !== '' && !isAbsolute(rel) && rel.split(/[\\/]/)[0] !== '..';
+}
+
+function hasNodeShebang(filePath: string): boolean {
+  const firstLine = head(filePath, SHEBANG_MAX_BYTES).split(/\r?\n/, 1)[0] ?? '';
+  return NODE_SHEBANG_PATTERN.test(firstLine);
+}
+
+function stripQuotes(value: string): string {
+  return value.replace(/^"|"$/g, '').trim();
+}
+
+function dedupePaths(dirs: readonly (string | undefined)[], requireAbsolute: boolean): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  const win = process.platform === 'win32';
+  for (const raw of dirs) {
+    if (!raw) continue;
+    const clean = stripQuotes(raw);
+    if (!clean || (requireAbsolute && !isAbsolute(clean))) continue;
+    const key = win ? clean.toLowerCase() : clean;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push(clean);
+  }
+  return result;
+}
+
+function parsePathDirs(raw: string): string[] {
+  const lastLine = raw.split(/\r?\n/).map((line) => line.trim()).filter(Boolean).pop() ?? '';
+  return dedupePaths(lastLine.split(delimiter), true);
+}
+
+function probeShellPath(shell: string): Promise<string[] | undefined> {
+  return new Promise((done) => {
+    let settled = false;
+    let timedOut = false;
+    let stdout = '';
+    let child: ChildProcess;
+    const finish = (dirs?: string[]) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      done(dirs);
+    };
+    try {
+      child = spawn(shell, ['-lc', 'printf "%s" "$PATH"'], {
+        detached: true,
+        shell: false,
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      });
+    } catch {
+      done(undefined);
+      return;
+    }
+    const timer = setTimeout(() => {
+      if (settled) return;
+      timedOut = true;
+      child.stdout?.destroy();
+      killTree(child, false, () => finish(undefined));
+    }, LOGIN_SHELL_TIMEOUT_MS);
+    child.stdout?.setEncoding('utf8').on('data', (chunk: string) => {
+      if (stdout.length < LOGIN_SHELL_MAX_BUFFER) {
+        stdout += chunk.slice(0, LOGIN_SHELL_MAX_BUFFER - stdout.length);
+      }
+    });
+    child.once('error', () => {
+      if (timedOut) return;
+      finish(undefined);
+    });
+    child.once('close', (code) => {
+      if (timedOut) return;
+      if (code !== 0) return finish(undefined);
+      const dirs = parsePathDirs(stdout);
+      finish(dirs.length > 0 ? dirs : undefined);
+    });
+  });
+}
+
+/** Returns cached absolute directories discovered from the user's POSIX login shell PATH. */
+export function extraSearchDirs(): string[] {
+  return [...cachedLoginShellDirs];
+}
+
+/** Reads the user's login-shell PATH once on macOS/Linux without mutating `process.env.PATH`. */
+export async function ensureLoginShellPath(): Promise<string[]> {
+  if (process.platform === 'win32') return [];
+  if (loginShellPromise) return [...(await loginShellPromise)];
+  loginShellPromise = (async () => {
+    const candidates = [process.env.SHELL, '/bin/zsh', '/bin/bash', '/bin/sh'];
+    const seen = new Set<string>();
+    for (const shell of candidates) {
+      if (!shell || !isAbsolute(shell) || seen.has(shell) || !realFile(shell)) continue;
+      seen.add(shell);
+      const dirs = await probeShellPath(shell);
+      if (dirs && dirs.length > 0) {
+        cachedLoginShellDirs = dirs;
+        return dirs;
+      }
+    }
+    cachedLoginShellDirs = [];
+    return [];
+  })();
+  return [...(await loginShellPromise)];
+}
+
+/** Returns a cloned child environment with nested-session markers stripped and PATH normalized. */
+export function sanitizedChildEnv(extraDirs?: string[]): NodeJS.ProcessEnv {
+  const win = process.platform === 'win32';
+  const env: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (value === undefined) continue;
+    const upper = key.toUpperCase();
+    if (STRIPPED_ENV_KEYS.has(upper)) continue;
+    if (win && upper === 'PATH') continue;
+    env[key] = value;
+  }
+  const currentPath = (process.env.PATH ?? process.env.Path ?? '').split(delimiter);
+  const pathEntries = dedupePaths([
+    dirname(process.execPath),
+    ...dedupePaths(extraDirs ?? [], true),
+    ...cachedLoginShellDirs,
+    ...currentPath,
+  ], false);
+  env.PATH = pathEntries.join(delimiter);
+  env.NO_COLOR = '1';
+  env.PYTHONUTF8 = '1';
+  env.TERM = 'dumb';
+  return env;
+}
+
+function searchExtensions(): string[] {
+  return process.platform === 'win32' ? ['.exe', '.com', '.cmd', '.bat', '.ps1', ''] : [''];
+}
+
+function paths(name: string): string[] {
+  const extensions = searchExtensions();
+  const dirs = dedupePaths((process.env.PATH ?? process.env.Path ?? '').split(delimiter), true);
+  return dirs.flatMap((dir) => extensions.map((ext) => join(dir, name + ext)).filter(existsSync));
+}
+
+export function onPath(name: string): string | undefined {
+  return paths(name).find((path) => !blockedWindowsApps(path));
+}
+
+function extractVersion(stdout?: string | null, stderr?: string | null): string | undefined {
+  const combined = stripAnsi([stdout ?? '', stderr ?? ''].filter(Boolean).join('\n'));
+  return combined.match(VERSION_PATTERN)?.[1];
+}
+
+export function verifyExecutableRunnable(cmd: Command, probe: VersionProbe = spawnSync): { ok: boolean; version?: string } {
+  if (blockedWindowsApps(cmd.command) || cmd.args.some(blockedWindowsApps)) return { ok: false };
+  const result = probe(cmd.command, [...cmd.args, '--version'], {
+    encoding: 'utf8',
+    shell: false,
+    windowsHide: true,
+    timeout: PROBE_TIMEOUT_MS,
+    maxBuffer: PROBE_MAX_BUFFER,
+    env: sanitizedChildEnv(),
+  });
+  if (result.error || result.status !== 0) return { ok: false };
+  return { ok: true, version: extractVersion(result.stdout, result.stderr) };
+}
+
+export function verifyExecutableRunnableAsync(
+  cmd: Command,
+  timeoutMs = PROBE_TIMEOUT_MS,
+): Promise<{ ok: boolean; version?: string; error?: string }> {
+  if (blockedWindowsApps(cmd.command) || cmd.args.some(blockedWindowsApps)) {
+    return Promise.resolve({ ok: false, error: 'Заблокированный путь WindowsApps' });
+  }
+  const limitMs = Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.floor(timeoutMs) : PROBE_TIMEOUT_MS;
+  return new Promise((done) => {
+    let settled = false;
+    let timedOut = false;
+    let stdout = '';
+    let stderr = '';
+    let child: ChildProcess;
+    const finish = (result: { ok: boolean; version?: string; error?: string }) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      done(result);
+    };
+    try {
+      child = spawn(cmd.command, [...cmd.args, '--version'], {
+        detached: process.platform !== 'win32',
+        shell: false,
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: sanitizedChildEnv(),
+      });
+    } catch (error) {
+      done({ ok: false, error: error instanceof Error ? error.message : 'Не удалось запустить процесс' });
+      return;
+    }
+    const timer = setTimeout(() => {
+      if (settled) return;
+      timedOut = true;
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      killTree(child, false, () => finish({ ok: false, error: `Превышено время ожидания (${limitMs} мс)` }));
+    }, limitMs);
+    child.stdout?.setEncoding('utf8').on('data', (chunk: string) => {
+      if (stdout.length < PROBE_MAX_BUFFER) stdout += chunk.slice(0, PROBE_MAX_BUFFER - stdout.length);
+    });
+    child.stderr?.setEncoding('utf8').on('data', (chunk: string) => {
+      if (stderr.length < PROBE_MAX_BUFFER) stderr += chunk.slice(0, PROBE_MAX_BUFFER - stderr.length);
+    });
+    child.once('error', (error) => {
+      if (timedOut) return;
+      finish({ ok: false, error: error.message });
+    });
+    child.once('close', (code, signal) => {
+      if (timedOut) return;
+      if (code === 0) {
+        finish({ ok: true, version: extractVersion(stdout, stderr) });
+        return;
+      }
+      const detail = stripAnsi(stderr || stdout).trim().slice(0, 200);
+      const fallback = signal ? `Процесс завершён по сигналу ${signal}` : `Код выхода ${code ?? 'неизвестен'}`;
+      finish({ ok: false, error: detail || fallback });
+    });
+  });
+}
+
+function packageRoots(bin: string, pkgName: string, isShim: boolean): string[] {
+  const binDir = dirname(bin);
+  const roots = [join(binDir, 'node_modules', pkgName)];
+  if (process.platform === 'win32') {
+    if (isShim) {
+      roots.push(
+        join(binDir, 'global', '5', 'node_modules', pkgName),
+        join(binDir, '..', 'Data', 'global', 'node_modules', pkgName),
+        join(homedir(), '.bun', 'install', 'global', 'node_modules', pkgName),
+      );
+    }
+  } else {
+    roots.push(join(binDir, '..', 'lib', 'node_modules', pkgName));
+  }
+  return [...new Set(roots)];
+}
+
+function resolvePackageBin(bin: string, name: string, pkgName: string, isShim: boolean): Command | undefined {
+  for (const root of packageRoots(bin, pkgName, isShim)) {
+    try {
+      const parsed: unknown = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
+      if (!parsed || typeof parsed !== 'object') continue;
+      const pkg = parsed as { bin?: string | Record<string, unknown> };
+      const entry = typeof pkg.bin === 'string' ? pkg.bin : pkg.bin?.[name];
+      if (typeof entry !== 'string' || !entry.trim()) continue;
+      const script = resolve(root, entry);
+      if (!isInsideDir(root, script) || !realFile(script)) continue;
+      if (!JS_EXT_PATTERN.test(script) && !hasNodeShebang(script)) continue;
+      return { command: process.execPath, args: [script] };
+    } catch {
+      /* Try the next package root. */
+    }
+  }
+  return undefined;
+}
+
+function parseShimJsTarget(bin: string): Command | undefined {
+  const content = head(bin, SHIM_MAX_BYTES);
+  if (!content) return undefined;
+  const baseDir = dirname(bin);
+  for (const pattern of SHIM_SCRIPT_PATTERNS) {
+    pattern.lastIndex = 0;
+    for (const match of content.matchAll(pattern)) {
+      const relPath = match[1]?.trim();
+      if (!relPath) continue;
+      const candidate = resolve(baseDir, relPath.replace(/[\\/]+/g, sep));
+      const real = realFile(candidate);
+      if (real && isRealDir(dirname(real))) {
+        return { command: process.execPath, args: [real] };
+      }
+    }
+  }
+  return undefined;
+}
+
+/** Package shims are never interpreted by a shell; only verified JS targets or native binaries run. */
 export function cliCommand(bin: string, name: string, packageName: string | readonly string[]): Command | undefined {
-  if (!isAbsolute(bin) || !realFile(bin)) return undefined;
-  if (/\.(?:[cm]?js)$/i.test(bin)) return { command: process.execPath, args: [bin] };
-  if (process.platform === 'win32' && /\.(exe|com)$/i.test(bin)) return { command: bin, args: [] };
+  const real = isAbsolute(bin) ? realFile(bin) : undefined;
+  if (!real) return undefined;
+  if (JS_EXT_PATTERN.test(bin)) return { command: process.execPath, args: [bin] };
+  if (process.platform === 'win32' && WIN_EXE_PATTERN.test(bin)) return { command: bin, args: [] };
+
+  const isShim = SHIM_EXT_PATTERN.test(bin);
   const candidates = typeof packageName === 'string' ? [packageName] : packageName;
   for (const pkgName of candidates) {
-    try {
-      const root = join(dirname(bin), 'node_modules', pkgName);
-      const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')) as { bin?: string | Record<string, unknown> };
-      const entry = typeof pkg.bin === 'string' ? pkg.bin : pkg.bin?.[name];
-      if (typeof entry !== 'string') continue;
-      const script = resolve(root, entry);
-      if (relative(root, script).split(/[\\/]/)[0] === '..' || !realFile(script) || !/\.[cm]?js$/i.test(script)) continue;
-      return { command: process.execPath, args: [script] };
-    } catch { /* Try the next package. */ }
+    const resolved = resolvePackageBin(bin, name, pkgName, isShim);
+    if (resolved) return resolved;
+  }
+
+  if (isShim) return parseShimJsTarget(bin);
+  if (process.platform !== 'win32' || !WIN_EXE_PATTERN.test(bin)) {
+    if (JS_EXT_PATTERN.test(real)) return { command: process.execPath, args: [real] };
+    if (hasNodeShebang(real)) return { command: process.execPath, args: [bin] };
   }
   return process.platform === 'win32' ? undefined : { command: bin, args: [] };
 }
 
-/**
- * npm's global folders: an office started from a shortcut may not have them on PATH,
- * yet that is where `npm i -g` puts claude, codex and agy.
- */
-export function npmGlobalBins(name: string): string[] {
-  const dirs = process.platform === 'win32'
-    ? [process.env.APPDATA && join(process.env.APPDATA, 'npm'), process.env.LOCALAPPDATA && join(process.env.LOCALAPPDATA, 'npm'), join(homedir(), 'AppData', 'Roaming', 'npm')]
-    : [join(homedir(), '.npm-global', 'bin'), join(homedir(), '.local', 'bin')];
-  const extensions = process.platform === 'win32' ? ['.exe', '.cmd', '.bat', ''] : [''];
-  return [...new Set(dirs.filter((dir): dir is string => !!dir))].flatMap((dir) => extensions.map((extension) => join(dir, name + extension))).filter(existsSync);
+function localAppDataDir(): string {
+  return process.env.LOCALAPPDATA ?? join(homedir(), 'AppData', 'Local');
 }
 
-export function findCli(name: string, packageName: string | readonly string[], candidates: string[] = [], probe = verifyExecutableRunnable): Command | undefined {
+function versionedBins(root: string, suffix: readonly string[]): string[] {
+  if (!isAbsolute(root)) return [];
+  return safeDir(root)
+    .sort((a, b) => compareVersions(b.replace(/^v/i, ''), a.replace(/^v/i, '')))
+    .map((version) => join(root, version, ...suffix));
+}
+
+/** Global package-manager and toolchain bin folders across Windows, macOS, and Linux. */
+export function npmGlobalBins(name: string): string[] {
+  const home = homedir();
+  let dirs: (string | undefined)[];
+  if (process.platform === 'win32') {
+    const local = localAppDataDir();
+    const userProfile = process.env.USERPROFILE || home;
+    dirs = [
+      process.env.APPDATA && join(process.env.APPDATA, 'npm'),
+      process.env.LOCALAPPDATA && join(process.env.LOCALAPPDATA, 'npm'),
+      join(home, 'AppData', 'Roaming', 'npm'),
+      join(local, 'pnpm'),
+      join(local, 'Volta', 'bin'),
+      join(userProfile, '.volta', 'bin'),
+      join(userProfile, '.bun', 'bin'),
+      join(userProfile, 'scoop', 'shims'),
+      join(userProfile, '.local', 'bin'),
+      join(userProfile, '.cargo', 'bin'),
+      join(local, 'Microsoft', 'WinGet', 'Links'),
+      ...cachedLoginShellDirs,
+    ];
+  } else {
+    const nvmDir = process.env.NVM_DIR?.trim() || join(home, '.nvm');
+    dirs = [
+      '/opt/homebrew/bin',
+      '/usr/local/bin',
+      '/home/linuxbrew/.linuxbrew/bin',
+      '/snap/bin',
+      join(home, '.npm-global', 'bin'),
+      join(home, '.local', 'bin'),
+      join(home, '.volta', 'bin'),
+      join(home, '.bun', 'bin'),
+      join(home, '.cargo', 'bin'),
+      join(home, 'Library', 'pnpm'),
+      join(home, '.local', 'share', 'pnpm'),
+      ...versionedBins(join(nvmDir, 'versions', 'node'), ['bin']),
+      ...versionedBins(join(home, '.fnm', 'node-versions'), ['installation', 'bin']),
+      join(home, '.local', 'share', 'mise', 'shims'),
+      join(home, '.asdf', 'shims'),
+      ...cachedLoginShellDirs,
+    ];
+  }
+  const extensions = searchExtensions();
+  return dedupePaths(dirs, true).flatMap((dir) => extensions.map((ext) => join(dir, name + ext)).filter(existsSync));
+}
+
+export function resolveOverride(
+  pathOverride: string | undefined,
+  name: string,
+  packageName: string | readonly string[],
+  probe: CommandProbe = verifyExecutableRunnable,
+): Command | undefined {
+  const trimmed = pathOverride?.trim();
+  if (!trimmed) return undefined;
+  const cmd = cliCommand(trimmed, name, packageName);
+  return cmd && probe(cmd).ok ? cmd : undefined;
+}
+
+export function findCli(
+  name: string,
+  packageName: string | readonly string[],
+  candidates: string[] = [],
+  probe: CommandProbe = verifyExecutableRunnable,
+  options: FindCliOptions = {},
+): Command | undefined {
+  const override = options.pathOverride?.trim();
+  if (override) {
+    const resolved = resolveOverride(override, name, packageName, probe);
+    if (resolved || options.strictOverride) return resolved;
+  }
   for (const bin of new Set([...candidates, ...paths(name), ...npmGlobalBins(name)])) {
+    if (!bin) continue;
     const cmd = cliCommand(bin, name, packageName);
     if (cmd && probe(cmd).ok) return cmd;
   }
@@ -122,20 +513,101 @@ export function cliOnPath(name: string, packageName: string): Command | undefine
   return findCli(name, packageName);
 }
 
-export function findAgy(pathOverride?: string): Command | undefined {
+export function findAgy(pathOverride?: string, options: Omit<FindCliOptions, 'pathOverride'> = {}): Command | undefined {
   const installed = process.platform === 'win32'
-    ? join(process.env.LOCALAPPDATA ?? join(homedir(), 'AppData', 'Local'), 'agy', 'bin', 'agy.exe')
+    ? join(localAppDataDir(), 'agy', 'bin', 'agy.exe')
     : join(homedir(), '.local', 'bin', 'agy');
-  const candidates = [pathOverride, process.env.LAND_AGY_BIN, installed].filter((value): value is string => !!value);
-  return findCli('agy', ['agy', '@google/agy', '@google/antigravity'], candidates);
+  const candidates = [process.env.LAND_AGY_BIN, installed].filter((value): value is string => !!value);
+  return findCli('agy', AGY_PACKAGES, candidates, verifyExecutableRunnable, {
+    strictOverride: options.strictOverride ?? true,
+    pathOverride,
+  });
+}
+
+export function findGemini(pathOverride?: string, options: Omit<FindCliOptions, 'pathOverride'> = {}): Command | undefined {
+  const candidates = [process.env.LAND_GEMINI_BIN].filter((value): value is string => !!value);
+  return findCli('gemini', GEMINI_PACKAGES, candidates, verifyExecutableRunnable, {
+    strictOverride: options.strictOverride ?? true,
+    pathOverride,
+  });
+}
+
+export function findOllama(pathOverride?: string, options: Omit<FindCliOptions, 'pathOverride'> = {}): Command | undefined {
+  const installed = process.platform === 'win32'
+    ? [
+        join(localAppDataDir(), 'Programs', 'Ollama', 'ollama.exe'),
+        join(process.env.ProgramFiles ?? 'C:\\Program Files', 'Ollama', 'ollama.exe'),
+      ]
+    : [
+        '/Applications/Ollama.app/Contents/Resources/ollama',
+        '/opt/homebrew/bin/ollama',
+        '/usr/local/bin/ollama',
+        '/usr/bin/ollama',
+      ];
+  const candidates = [process.env.LAND_OLLAMA_BIN, ...installed].filter((value): value is string => !!value);
+  return findCli('ollama', OLLAMA_PACKAGES, candidates, verifyExecutableRunnable, {
+    strictOverride: options.strictOverride ?? true,
+    pathOverride,
+  });
+}
+
+interface ParsedSemver {
+  core: (number | string)[];
+  pre: string[];
+}
+
+function parseSemver(raw: string): ParsedSemver {
+  const withoutMeta = raw.trim().replace(/^v/i, '').split('+', 1)[0] ?? '';
+  const dash = withoutMeta.indexOf('-');
+  const corePart = dash === -1 ? withoutMeta : withoutMeta.slice(0, dash);
+  const prePart = dash === -1 ? '' : withoutMeta.slice(dash + 1);
+  const core = corePart
+    .split('.')
+    .filter((segment) => segment.length > 0)
+    .map((segment) => (NUMERIC_PATTERN.test(segment) ? Number(segment) : segment));
+  const pre = prePart ? prePart.split('.').filter((segment) => segment.length > 0) : [];
+  return { core, pre };
+}
+
+function compareIdentifiers(a: string, b: string): number {
+  const aNum = NUMERIC_PATTERN.test(a);
+  const bNum = NUMERIC_PATTERN.test(b);
+  if (aNum && bNum) return Number(a) - Number(b);
+  if (aNum) return -1;
+  if (bNum) return 1;
+  return a < b ? -1 : a > b ? 1 : 0;
 }
 
 export function compareVersions(a: string, b: string): number {
-  const pa = a.split('.').map(Number);
-  const pb = b.split('.').map(Number);
-  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
-    const d = (pa[i] || 0) - (pb[i] || 0);
-    if (d) return d;
+  const pa = parseSemver(a);
+  const pb = parseSemver(b);
+  if (pa.core.length === 0 && pb.core.length === 0) return 0;
+  if (pa.core.length === 0) return -1;
+  if (pb.core.length === 0) return 1;
+
+  const maxCore = Math.max(pa.core.length, pb.core.length);
+  for (let i = 0; i < maxCore; i++) {
+    const av = pa.core[i] ?? 0;
+    const bv = pb.core[i] ?? 0;
+    if (typeof av === 'number' && typeof bv === 'number') {
+      if (av !== bv) return av - bv;
+    } else if (typeof av === 'number') {
+      return 1;
+    } else if (typeof bv === 'number') {
+      return -1;
+    } else if (av !== bv) {
+      return av < bv ? -1 : 1;
+    }
   }
-  return 0;
+
+  if (pa.pre.length === 0 && pb.pre.length === 0) return 0;
+  if (pa.pre.length === 0) return 1;
+  if (pb.pre.length === 0) return -1;
+
+  const minPre = Math.min(pa.pre.length, pb.pre.length);
+  for (let i = 0; i < minPre; i++) {
+    const diff = compareIdentifiers(pa.pre[i], pb.pre[i]);
+    if (diff !== 0) return diff;
+  }
+  return pa.pre.length - pb.pre.length;
 }

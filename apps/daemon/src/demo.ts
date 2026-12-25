@@ -1,26 +1,35 @@
 import type { Activity, AgentState } from '@land/protocol';
 import type { Store } from './store.ts';
 
-const CAST = [
-  { id: 'demo:1', title: 'Рефакторинг авторизации', project: 'api-server', model: 'claude-opus-5-5', effort: 'high' },
-  { id: 'demo:2', title: 'Лендинг для релиза', project: 'website', model: 'claude-sonnet-5-5' },
-  { id: 'demo:3', title: 'Починить флейки тесты', project: 'api-server', model: 'gpt-6.1-terra', effort: 'medium' },
-  { id: 'demo:4', title: 'Миграция БД', project: 'billing', model: 'gpt-6.1-sol', effort: 'xhigh' },
-  { id: 'demo:5', title: 'Ресёрч конкурентов', project: 'website', model: 'claude-haiku-5-5' },
-  { id: 'demo:6', title: 'Сказка для онбординга', project: 'website', model: 'claude-fable-5-1' },
-  { id: 'demo:7', title: 'Ночной прогон', project: 'billing', model: 'gpt-6-luna', effort: 'low' },
-  { id: 'demo:8', title: 'Поиск по логам', project: 'api-server', model: 'gpt-6-astra' },
-].map((c) => ({ ...c, source: 'demo' as AgentState['source'] }));
-// Antigravity keeps its own source: its character is chosen by source, not by model.
-CAST.push({ id: 'demo:9', title: 'Прототип без гравитации', project: 'website', model: '', source: 'antigravity' });
+interface DemoMember {
+  readonly id: string;
+  readonly title: string;
+  readonly project: string;
+  readonly model: string;
+  readonly effort?: string;
+  readonly source: AgentState['source'];
+}
 
-const STEPS: [Activity, string][] = [
+const CAST: readonly DemoMember[] = [
+  { id: 'demo:1', title: 'Рефакторинг авторизации', project: 'api-server', model: 'claude-opus-4-7', effort: 'high', source: 'demo' },
+  { id: 'demo:2', title: 'Лендинг для релиза', project: 'website', model: 'claude-sonnet-4-6', source: 'demo' },
+  { id: 'demo:3', title: 'Починить нестабильные тесты', project: 'api-server', model: 'gpt-5.3-codex', effort: 'medium', source: 'demo' },
+  { id: 'demo:4', title: 'Миграция базы данных', project: 'billing', model: 'gpt-5.4', effort: 'xhigh', source: 'demo' },
+  { id: 'demo:5', title: 'Разбор требований', project: 'website', model: 'claude-haiku-4-5', source: 'demo' },
+  { id: 'demo:6', title: 'Тексты для онбординга', project: 'website', model: 'claude-sonnet-4-6', source: 'demo' },
+  { id: 'demo:7', title: 'Ночной прогон проверок', project: 'billing', model: 'o4-mini', effort: 'low', source: 'demo' },
+  { id: 'demo:8', title: 'Поиск по логам', project: 'api-server', model: 'qwen2.5-coder:7b', source: 'ollama' },
+  { id: 'demo:9', title: 'Прототип интерфейса', project: 'website', model: 'gemini-2.5-pro', source: 'antigravity' },
+  { id: 'demo:10', title: 'Сводка по проекту', project: 'billing', model: 'gemini-2.5-pro', source: 'gemini' },
+];
+
+const STEPS: readonly [Activity, string][] = [
   ['think', 'Размышляет'],
   ['read', 'Читает auth.ts'],
   ['read', 'Ищет «useSession»'],
   ['write', 'Правит login.tsx'],
   ['bash', 'npm test'],
-  ['web', 'Гуглит «oauth pkce»'],
+  ['web', 'Ищет документацию «oauth pkce»'],
   ['plan', 'Обновляет план'],
   ['talk', 'Ставит задачу: проверить типы'],
   ['wait', 'Ждёт разрешения: Bash'],
@@ -41,7 +50,7 @@ export function startDemo(store: Store): void {
     if (activity === 'bash' && Math.random() < 0.5) {
       // A test run that ends green or red after a few seconds.
       store.tool(c.id, 'Bash', 'bash', 'npm test', now, true);
-      setTimeout(() => store.toolDone(c.id, Date.now(), Math.random() < 0.7), 4_000);
+      setTimeout(() => store.toolDone(c.id, Date.now(), Math.random() < 0.7), 4_000).unref();
     }
     if (activity === 'talk') {
       const sub = `${c.id}:sub${++n}`;
@@ -56,8 +65,8 @@ export function startDemo(store: Store): void {
         cwd: '',
       });
       store.tool(sub, 'Demo', 'read', 'Читает tsconfig.json', now);
-      setTimeout(() => store.tool(sub, 'Demo', 'bash', 'tsc --noEmit', Date.now()), 6_000);
-      setTimeout(() => store.remove(sub), 14_000);
+      setTimeout(() => store.tool(sub, 'Demo', 'bash', 'tsc --noEmit', Date.now()), 6_000).unref();
+      setTimeout(() => store.remove(sub), 14_000).unref();
     }
   }, 2_500).unref();
 }

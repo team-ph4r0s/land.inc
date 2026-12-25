@@ -2,16 +2,48 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
 import { AntigravityExecutor } from './executors/antigravity.ts';
+import { parseAgyModels } from './model-catalog.ts';
 import { TaskBoard } from './tasks.ts';
 import { Store } from './store.ts';
 import type { Task } from '@land/protocol';
 import { createTeamCoordinator } from './team.ts';
 import { fakeExecutors } from './fake-executors.ts';
 
-test('Antigravity discovers models separated by tabs', () => {
+test('Antigravity discovers models separated by tabs', async () => {
   const script = fileURLToPath(new URL('../test/fakes/fake-antigravity.mjs', import.meta.url));
   const executor = new AntigravityExecutor({ command: { command: process.execPath, args: [script] } });
-  assert.deepEqual(executor.status().models, [{ id: 'gemini-3.8-flash-low', label: 'Gemini 3.8 Flash (Low)', efforts: ['low', 'medium', 'high'] }]);
+  assert.deepEqual((await executor.statusAsync()).models, [
+    { id: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro', efforts: ['low', 'medium', 'high'] },
+    { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash', efforts: ['low', 'medium', 'high'] },
+  ]);
+  assert.deepEqual(
+    parseAgyModels('gemini-3.1-pro-high\tGemini 3.1 Pro (High)\n').map(({ id, label, efforts }) => ({ id, label, efforts })),
+    [{ id: 'gemini-3.1-pro-high', label: 'Gemini 3.1 Pro (High)', efforts: undefined }],
+  );
+});
+
+test('Antigravity integrates catalog models and surfaces probe errors', { timeout: 10000 }, async () => {
+  const script = fileURLToPath(new URL('../test/fakes/fake-antigravity.mjs', import.meta.url));
+  const executor = new AntigravityExecutor({ command: { command: process.execPath, args: [script] } });
+  const catalogModels = [
+    { id: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro', efforts: ['low', 'medium', 'high'] },
+    { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash', efforts: ['low', 'medium', 'high'] },
+    { id: 'gemini-3.1-pro-high', label: 'Gemini 3.1 Pro (High)' },
+  ];
+  assert.deepEqual(executor.status(catalogModels), { available: true, models: catalogModels });
+  const emptyStatus = executor.status([]);
+  assert.equal(emptyStatus.available, false);
+  assert.ok(emptyStatus.note);
+
+  const failing = new AntigravityExecutor({
+    command: { command: process.execPath, args: ['-e', 'console.error("Not logged in"); process.exit(1);'] },
+  });
+  const asyncStatus = await failing.statusAsync();
+  assert.equal(asyncStatus.available, false);
+  assert.deepEqual(asyncStatus.models, []);
+  assert.match(asyncStatus.note!, /не авторизован|agy login/i);
+  assert.equal((await failing.checkAuthAsync()).state, 'unauthenticated');
+  assert.equal(failing.status(catalogModels).available, false);
 });
 
 test('Antigravity task and reply use the documented stream protocol and retain the conversation', { timeout: 10000 }, async () => {
@@ -53,7 +85,7 @@ test('Antigravity can review a Claude task and the author resumes', { timeout: 1
       if (task.status === 'done' && task.continues) { clearTimeout(timer); resolve(); }
     });
   });
-  const collab = coordinator.startTeam({ prompt: 'Проверь проект', cwd: process.cwd(), executor: 'claude', model: 'claude-haiku-5-5', access: 'read' }, [{ executor: 'antigravity', model: 'model-test' }]);
+  const collab = coordinator.startTeam({ prompt: 'Проверь проект', cwd: process.cwd(), executor: 'claude', model: 'claude-haiku-4-5', access: 'read' }, [{ executor: 'antigravity', model: 'model-test' }]);
   await completed;
   const card = coordinator.list().find((c) => c.id === collab.id)!;
   assert.equal(card.status, 'done');

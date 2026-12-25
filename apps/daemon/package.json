@@ -2,6 +2,17 @@
   "name": "@land/daemon",
   "private": true,
   "type": "module",
+  "license": "GPL-3.0-or-later",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/team-ph4r0s/land.inc.git",
+    "directory": "apps/daemon"
+  },
+  "homepage": "https://github.com/team-ph4r0s/land.inc#readme",
+  "funding": {
+    "type": "lava.top",
+    "url": "https://app.lava.top/pharosteam"
+  },
   "scripts": {
     "start": "node --disable-warning=ExperimentalWarning src/main.ts",
     "demo": "node --disable-warning=ExperimentalWarning src/main.ts --demo"

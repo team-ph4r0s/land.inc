@@ -1,24 +1,115 @@
-import { DEFAULT_SETTINGS, MCP_IDS, type BackupFile, type ConversationMeta, type DeepPartial, type LandSettings, type WorkflowPreset } from '@land/protocol';
+import {
+  DEFAULT_SETTINGS,
+  EXECUTOR_IDS,
+  MCP_IDS,
+  isCustomModelId,
+  type BackupFile,
+  type ConversationMeta,
+  type DeepPartial,
+  type Executor,
+  type LandSettings,
+  type WorkflowPreset,
+} from '@land/protocol';
 import { homedir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
-import { type AgentService, executorId, integer, text, validAdvanced, validAgents } from './agents.ts';
+import { type AgentService, integer, text, validAdvanced, validAgents } from './agents.ts';
 import { readJson, record, type Validator, writeJson } from './json-store.ts';
 
 export const LAND_HOME = process.env.LAND_HOME ?? join(homedir(), '.land');
+
+const MAX_PATH_LENGTH = 4096;
+const MAX_URL_LENGTH = 2048;
+const MAX_COMPLETED_TASKS = 1_000_000;
+const SHELL_META_RE = /[;&|`$<>\r\n]/;
+const SCRIPT_EXT_RE = /\.(?:exe|cmd|bat|ps1|js|mjs|cjs)$/;
+const PROVIDER_BINARY_RE: Record<Executor, RegExp> = {
+  claude: /^(claude|anthropic|node)/i,
+  codex: /^(codex|node)/i,
+  antigravity: /^(agy|antigravity-cli|node)/i,
+  gemini: /^(gemini|node)/i,
+  ollama: /^(ollama)/i,
+};
+const BLOCKED_METADATA_HOSTS = new Set([
+  '169.254.169.254',
+  '100.100.100.200',
+  'metadata.google.internal',
+  'metadata.goog',
+  'fd00:ec2::254',
+]);
+const VALID_BACKUP_VERSIONS = new Set(['1.5', '2.0']);
+const VALID_TOPOLOGIES = ['sequential', 'critic-loop', 'council', 'manager'];
+const VALID_STEP_KINDS = ['worker', 'critic', 'fixer', 'synthesizer', 'manager'];
+const VALID_PRODUCES = [
+  'ArchitectureSpec', 'ImplementationDiff', 'VerificationReport', 'SecurityAudit',
+  'ChapterOutline', 'ChapterDraft', 'ContinuityAndLogicCritique', 'StylisticPolishedManuscript',
+  'Synthesis', 'Plan', 'Generic',
+];
+
+const isExecutorId = (value: unknown): value is Executor =>
+  typeof value === 'string' && EXECUTOR_IDS.includes(value as Executor);
 
 type Rule = (value: unknown) => boolean;
 type Rules = { [key: string]: Rule | Rules };
 const oneOf = (...values: unknown[]): Rule => (value) => values.includes(value);
 const bool: Rule = (value) => typeof value === 'boolean';
-const path: Rule = (value) => text(value, 4096) && (!value || isAbsolute(value));
+const path: Rule = (value) => text(value, MAX_PATH_LENGTH) && (!value || isAbsolute(value));
+
+function hasTraversalSegment(raw: string): boolean {
+  return raw.split(/[\\/]/).includes('..');
+}
+
+function isAllowedProviderPath(executor: Executor, value: unknown): boolean {
+  if (!text(value, MAX_PATH_LENGTH)) return false;
+  if (!value) return true;
+  if (!isAbsolute(value) || hasTraversalSegment(value) || SHELL_META_RE.test(value)) return false;
+  const file = value.split(/[\\/]/).pop() ?? '';
+  const stem = file.toLowerCase().replace(SCRIPT_EXT_RE, '');
+  return stem.length > 0 && PROVIDER_BINARY_RE[executor].test(stem);
+}
+
+const providerPath = (executor: Executor): Rule =>
+  (value) => isAllowedProviderPath(executor, value);
+
+function isBlockedMetadataHost(hostname: string): boolean {
+  const host = hostname.replace(/^\[|\]$/g, '').replace(/\.+$/, '').toLowerCase();
+  if (!host || host.includes('%')) return true;
+  if (BLOCKED_METADATA_HOSTS.has(host) || host.endsWith('.metadata.google.internal')) return true;
+  if (/^169\.254\.\d{1,3}\.\d{1,3}$/.test(host)) return true;
+  // Reject IPv4-mapped IPv6 addresses (e.g. [::ffff:169.254.169.254] / [::ffff:a9fe:a9fe]).
+  if (/^::ffff:/i.test(host) || /^0*:0*:0*:0*:0*:ffff:/i.test(host)) return true;
+  return false;
+}
+
+const providerBaseUrl: Rule = (value) => {
+  if (!text(value, MAX_URL_LENGTH)) return false;
+  if (!value) return true;
+  if (value !== value.trim() || /[\s\r\n]/.test(value)) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) return false;
+  return !isBlockedMetadataHost(parsed.hostname);
+};
+
 const rules: Rules = {
   general: {
     theme: oneOf('system', 'dark', 'light'),
     uiScale: (v) => typeof v === 'number' && v >= 0.8 && v <= 1.4,
     fps: oneOf(30, 60),
-    backgroundPowerSave: bool, residents: oneOf('on', 'calm', 'off'), soundOnFinish: bool, browserNotifications: bool,
+    backgroundPowerSave: bool,
+    residents: oneOf('on', 'calm', 'off'),
+    soundOnFinish: bool,
+    browserNotifications: bool,
+    onboardingDone: bool,
+    completedTasksCount: (v) => integer(v, 0, MAX_COMPLETED_TASKS),
   },
-  providers: { claude: { pathOverride: path }, codex: { pathOverride: path }, antigravity: { pathOverride: path } },
+  providers: Object.fromEntries(
+    EXECUTOR_IDS.map((id) => [id, { pathOverride: providerPath(id), baseUrl: providerBaseUrl }]),
+  ),
   mcp: { enabled: Object.fromEntries(MCP_IDS.map((id) => [id, bool])), compactThresholdChars: (v) => integer(v, 1, 2_000_000) },
   teams: { maxConcurrentTasks: (v) => integer(v, 1, 8), artifactsDir: path, autosaveDrafts: bool, captureLimitChars: (v) => integer(v, 200_000, 2_000_000) },
   security: { shieldEnabled: bool },
@@ -32,6 +123,7 @@ function merge(base: object, input: unknown, schema: Rules, parent = ''): object
     const name = parent + key;
     const rule = Object.hasOwn(schema, key) ? schema[key] : undefined;
     if (!rule) throw new Error('Неизвестная настройка ' + name);
+    if (field === undefined) continue;
     if (typeof rule !== 'function') result[key] = merge(record(result[key]) ?? {}, field, rule, name + '.');
     else if (rule(field)) result[key] = field;
     else throw new Error('Некорректное значение ' + name);
@@ -59,17 +151,46 @@ export function validPresets(value: unknown): value is WorkflowPreset[] {
     const v = record(item);
     return !!v && text(v.id, 100, true) && text(v.name, 160, true) && text(v.description, 12_000) &&
       (v.builtin === undefined || typeof v.builtin === 'boolean') &&
-      typeof v.topology === 'string' && ['sequential', 'critic-loop', 'council', 'manager'].includes(v.topology) &&
+      typeof v.topology === 'string' && VALID_TOPOLOGIES.includes(v.topology) &&
       Array.isArray(v.steps) && v.steps.length > 0 && v.steps.every((step: unknown) => {
         const s = record(step);
-        return !!s && executorId(s.executor) && text(s.title, 160, true) && text(s.model, 200, true) &&
+        return !!s && isExecutorId(s.executor) && text(s.title, 160, true) &&
+          text(s.model, 200, false) && (s.model === '' || isCustomModelId(s.model)) &&
           (s.agentId === undefined || text(s.agentId, 100, true)) && (s.effort === undefined || text(s.effort, 30, true)) &&
-          (s.access === 'read' || s.access === 'write') && typeof s.kind === 'string' && ['worker', 'critic', 'fixer', 'synthesizer', 'manager'].includes(s.kind) &&
-          typeof s.produces === 'string' && ['ArchitectureSpec', 'ImplementationDiff', 'VerificationReport', 'SecurityAudit', 'ChapterOutline', 'ChapterDraft',
-            'ContinuityAndLogicCritique', 'StylisticPolishedManuscript', 'Synthesis', 'Plan', 'Generic'].includes(s.produces) &&
+          (s.access === 'read' || s.access === 'write') && typeof s.kind === 'string' && VALID_STEP_KINDS.includes(s.kind) &&
+          typeof s.produces === 'string' && VALID_PRODUCES.includes(s.produces) &&
           (s.advanced === undefined || validAdvanced(s.advanced, s.executor));
       });
   }) && new Set(value.map((v: WorkflowPreset) => v.id)).size === value.length;
+}
+
+function inspectBackupProviders(
+  rawSettings: Record<string, unknown>,
+  previousProviders: LandSettings['providers'],
+): boolean {
+  if (rawSettings.providers === undefined) return false;
+  const providers = record(rawSettings.providers);
+  if (!providers) throw new Error('Некорректные настройки providers');
+  let ignoredOverrides = false;
+  for (const [id, entry] of Object.entries(providers)) {
+    if (!isExecutorId(id)) throw new Error('Неизвестная настройка providers.' + id);
+    const fields = record(entry);
+    if (!fields) throw new Error('Некорректные настройки providers.' + id);
+    for (const [key, field] of Object.entries(fields)) {
+      if (key !== 'pathOverride' && key !== 'baseUrl') {
+        throw new Error(`Неизвестная настройка providers.${id}.${key}`);
+      }
+      if (field === undefined) continue;
+      if (key === 'pathOverride') {
+        if (!text(field, MAX_PATH_LENGTH)) throw new Error(`Некорректное значение providers.${id}.pathOverride`);
+        if (field !== previousProviders[id].pathOverride) ignoredOverrides = true;
+      } else {
+        if (!providerBaseUrl(field)) throw new Error(`Некорректное значение providers.${id}.baseUrl`);
+        if (field !== previousProviders[id].baseUrl) ignoredOverrides = true;
+      }
+    }
+  }
+  return ignoredOverrides;
 }
 
 class Collection<T> {
@@ -114,20 +235,21 @@ export class SettingsService {
   }
 
   exportBackup(agents: AgentService, presets = this.listPresets()): BackupFile {
-    return { format: 'land-backup', version: '1.5', exportedAt: Date.now(), settings: this.get(),
+    return { format: 'land-backup', version: '2.0', exportedAt: Date.now(), settings: this.get(),
       agents: agents.list(), presets, conversations: this.meta() };
   }
 
   importBackup(value: unknown, agents: AgentService): boolean {
     const v = record(value);
-    if (!v || v.format !== 'land-backup' || v.version !== '1.5' || !integer(v.exportedAt, 0, Number.MAX_SAFE_INTEGER) ||
-      !validAgents(v.agents) || !validPresets(v.presets) || !validMetaList(v.conversations)) throw new Error('Некорректный файл резервной копии 1.5');
-    const next = mergeSettings(v.settings);
+    if (!v || v.format !== 'land-backup' || typeof v.version !== 'string' || !VALID_BACKUP_VERSIONS.has(v.version) ||
+      !integer(v.exportedAt, 0, Number.MAX_SAFE_INTEGER) ||
+      !validAgents(v.agents) || !validPresets(v.presets) || !validMetaList(v.conversations)) throw new Error('Некорректный файл резервной копии');
+    const rawSettings = record(v.settings);
+    if (!rawSettings) throw new Error('Некорректные настройки ');
     const previous = this.exportBackup(agents);
-    const ignoredOverrides = Object.keys(next.providers).some((id) => executorId(id) &&
-      next.providers[id].pathOverride !== previous.settings.providers[id].pathOverride);
-    // A backup is data. Importing it cannot select a local executable to launch.
-    next.providers = previous.settings.providers;
+    // A backup is data. Importing it cannot select a local executable or redirect provider endpoints.
+    const ignoredOverrides = inspectBackupProviders(rawSettings, previous.settings.providers);
+    const next = mergeSettings({ ...rawSettings, providers: previous.settings.providers });
     const rollback: (() => void)[] = [];
     try {
       this.settings.replace(next);

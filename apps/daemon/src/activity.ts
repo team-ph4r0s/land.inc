@@ -39,21 +39,29 @@ function describe(name: string, input: Input): ToolInfo {
   const n = name;
   switch (true) {
     case /^(read_file|view_file)$/.test(n):
-      return { activity: 'read', detail: clip(str(input.toolSummary) || `Читает ${file(input.Path) || file(input.AbsolutePath) || 'файл'}`) };
-    case /^(write_file|edit_file|write_to_file|replace_file_content)$/.test(n):
-      return { activity: 'write', detail: clip(str(input.toolSummary) || `Правит ${file(input.Path) || file(input.TargetFile) || 'файл'}`) };
+      return { activity: 'read', detail: clip(str(input.toolSummary) || `Читает ${file(input.Path) || file(input.AbsolutePath) || file(input.file_path) || file(input.absolute_path) || 'файл'}`) };
+    case /^(write_file|edit_file|write_to_file|replace_file_content|replace)$/.test(n):
+      return { activity: 'write', detail: clip(str(input.toolSummary) || `Правит ${file(input.Path) || file(input.TargetFile) || file(input.file_path) || 'файл'}`) };
     case n === 'run_command': {
       const cmd = str(input.CommandLine);
       return { activity: shellActivity(cmd), detail: clip(str(input.toolSummary) || cmd) };
     }
-    case /^(search_web|read_url_content)$/.test(n):
+    case n === 'run_shell_command': {
+      const cmd = str(input.command);
+      return { activity: shellActivity(cmd), detail: clip(str(input.description) || str(input.toolSummary) || cmd) };
+    }
+    case /^(search_web|read_url_content|google_web_search)$/.test(n):
       return { activity: 'web', detail: clip(str(input.toolSummary) || str(input.query) || str(input.Url) || 'Ищет в интернете') };
     case n === 'manage_task':
       return { activity: 'plan', detail: clip(str(input.toolSummary) || 'Обновляет план') };
     case /^(Read|NotebookRead)$/.test(n):
       return { activity: 'read', detail: `Читает ${file(input.file_path) || 'файл'}` };
-    case /^(Grep|Glob|LS|ToolSearch)$/.test(n):
-      return { activity: 'read', detail: `Ищет ${clip(str(input.pattern) || str(input.query), 40)}` };
+    case n === 'list_directory':
+      return { activity: 'read', detail: `Смотрит ${file(input.dir_path) || file(input.path) || file(input.Path) || 'папку'}` };
+    case /^(Grep|Glob|glob|LS|ToolSearch)$/.test(n): {
+      const q = clip(str(input.pattern) || str(input.query), 40);
+      return { activity: 'read', detail: q ? `Ищет ${q}` : 'Ищет файлы' };
+    }
     case /^(Edit|MultiEdit|Write|NotebookEdit)$/.test(n):
       return { activity: 'write', detail: `Правит ${file(input.file_path) || file(input.notebook_path) || 'файл'}` };
     case n === 'apply_patch':
@@ -76,8 +84,10 @@ function describe(name: string, input: Input): ToolInfo {
       return { activity: 'bash', detail: 'Следит за процессом' };
     case /^(WebSearch|web_search)$/.test(n):
       return { activity: 'web', detail: `Гуглит «${clip(str(input.query), 40)}»` };
-    case n === 'WebFetch':
-      return { activity: 'web', detail: `Открывает ${clip(str(input.url), 40)}` };
+    case /^(WebFetch|web_fetch)$/.test(n): {
+      const target = clip(str(input.url) || str(input.prompt), 40);
+      return { activity: 'web', detail: target ? `Открывает ${target}` : 'Открывает страницу' };
+    }
     case /browser|chrome|playwright|puppeteer/i.test(n):
       return { activity: 'web', detail: 'Работает в браузере' };
     case /^(Agent|Task|spawn_agent|invoke_subagent)$/.test(n):
@@ -88,8 +98,10 @@ function describe(name: string, input: Input): ToolInfo {
       return { activity: 'plan', detail: 'Обновляет план' };
     case /^(AskUserQuestion|request_user_input|ask_question)$/.test(n):
       return { activity: 'wait', detail: 'Задаёт вам вопрос' };
-    case n.startsWith('mcp__'):
-      return { activity: 'write', detail: `Инструмент ${clip(n.split('__').pop() ?? n, 30)}` };
+    case n.startsWith('mcp__'): {
+      const suffix = n.split('__').pop() || n;
+      return { activity: mcpActivity(suffix), detail: `Инструмент ${clip(suffix, 30)}` };
+    }
     default:
       return { activity: 'write', detail: clip(n, 40) };
   }
@@ -125,17 +137,93 @@ function describeCodeMode(code: string): ToolInfo {
   return { activity: 'think', detail: 'Размышляет' };
 }
 
+function mcpActivity(suffix: string): Activity {
+  const words = new Set(
+    suffix
+      .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+      .toLowerCase()
+      .split(/[^a-z0-9]+/)
+      .filter(Boolean),
+  );
+  if (words.has('web') || words.has('fetch')) return 'web';
+  if (words.has('read') || words.has('search') || words.has('list')) return 'read';
+  if (words.has('write') || words.has('edit')) return 'write';
+  return 'think';
+}
+
+const STILL_RUNNING_RE = /\b(?:still running|yield(?:ed)?)\b/i;
+
+// Runner-specific summary patterns avoid matching ordinary prose.
+const JEST_VITEST_SUMMARY_RE =
+  /^[ \t]*(?:Tests|Test Suites|Test Files)(?::[ \t]+|[ \t]+)\d+[ \t]+(?:passed|failed|skipped|todo|pending|xfailed|xpassed|errors?)(?:$|[ \t]*[,|;)(]|[ \t]+total\b).*$/gim;
+const JEST_VITEST_FAIL_RE = /\b[1-9]\d*[ \t]+failed(?:$|[ \t]*[,|;)(]|[ \t]+total\b)/i;
+const JEST_VITEST_PASS_RE = /\b[1-9]\d*[ \t]+passed(?:$|[ \t]*[,|;)(]|[ \t]+total\b)/i;
+
+const PYTEST_BANNER_RE = /={2,}[^\n]*\b\d+[ \t]+(?:passed|failed|errors?|skipped|deselected|xfailed|xpassed|warnings?|subtests?)\b[^\n]*={2,}/gi;
+const PYTEST_LINE_RE =
+  /^[ \t]*\d+[ \t]+(?:passed|failed|errors?|skipped|deselected|xfailed|xpassed|warnings?|subtests?)(?:,[ \t]+\d+[ \t]+(?:passed|failed|errors?|skipped|deselected|xfailed|xpassed|warnings?|subtests?))*[ \t]+in[ \t]+\d+(?:\.\d+)?s\b/gim;
+const PYTEST_SECTION_FAIL_RE = /={2,}[ \t]+(?:FAILURES|ERRORS)[ \t]+={2,}/;
+const PYTEST_FAIL_COUNT_RE = /\b[1-9]\d*[ \t]+(?:failed|errors?)\b/i;
+const PYTEST_PASS_COUNT_RE = /\b[1-9]\d*[ \t]+passed\b/i;
+
+const TEST_FAIL_RES = [
+  /ℹ[ \t]+fail[ \t]+[1-9]\d*\b/i,
+  /(?:^|\n)[ \t]*#[ \t]+fail[ \t]+[1-9]\d*\b/i,
+  /(?:^|\n)[ \t]*not ok[ \t]+\d+\b/,
+  PYTEST_SECTION_FAIL_RE,
+  /\btest result:[ \t]*FAILED\b/,
+  /(?:^|\n)[ \t]*---[ \t]+FAIL:[ \t]+\S+/,
+  /(?:^|\n)[ \t]*FAIL[ \t]+\S+(?:[ \t]+\d+\.\d+s|[ \t]+\[(?:build|setup) failed\])/,
+  /(?:^|\n)[ \t]*[1-9]\d*[ \t]+failing\b/,
+];
+
+const TEST_PASS_RES = [
+  /ℹ[ \t]+fail[ \t]+0\b/i,
+  /(?:^|\n)[ \t]*#[ \t]+fail[ \t]+0\b/i,
+  /\btest result:[ \t]*ok\b/,
+  /(?:^|\n)[ \t]*ok[ \t]+\S+(?:[ \t]+\d+\.\d+s|[ \t]+\(cached\))(?:$|\s)/,
+  /(?:^|\n)[ \t]*[1-9]\d*[ \t]+passing[ \t]+\(\d+(?:ms|s|m)\)/,
+];
+
+function summarizeMatches(
+  text: string,
+  lineRe: RegExp,
+  failRe: RegExp,
+  passRe: RegExp,
+): boolean | undefined {
+  let sawPass = false;
+  for (const match of text.matchAll(lineRe)) {
+    const segment = match[0];
+    if (failRe.test(segment)) return false;
+    if (passRe.test(segment)) sawPass = true;
+  }
+  return sawPass ? true : undefined;
+}
+
 /** Did a test run pass, judging by its output? undefined when the output does not say. */
 export function testOutcome(text: string): boolean | undefined {
-  if (/still running|session id|yield(ed)?\b/i.test(text)) return undefined;
-  if (/\b[1-9]\d*\s+(failed|failing|failures?)\b|ℹ fail [1-9]|\bnot ok\b|\bFAILED\b|test result: FAILED|exit(ed with)? code:?\s*[1-9]/i.test(text)) return false;
-  // A summary of the whole run: node --test, jest/vitest "Tests: N passed", pytest "N passed", cargo "test result: ok".
-  if (/ℹ fail 0\b|\b0 fail(ed|ures?)?\b|Tests?:\s+\d+ passed|=+ \d+ passed|test result: ok\b|\b\d+ passing\b/i.test(text)) return true;
+  if (STILL_RUNNING_RE.test(text)) return undefined;
+  if (TEST_FAIL_RES.some((re) => re.test(text))) return false;
+
+  const jestVitest = summarizeMatches(text, JEST_VITEST_SUMMARY_RE, JEST_VITEST_FAIL_RE, JEST_VITEST_PASS_RE);
+  if (jestVitest === false) return false;
+
+  const pytestBanner = summarizeMatches(text, PYTEST_BANNER_RE, PYTEST_FAIL_COUNT_RE, PYTEST_PASS_COUNT_RE);
+  if (pytestBanner === false) return false;
+
+  const pytestLine = summarizeMatches(text, PYTEST_LINE_RE, PYTEST_FAIL_COUNT_RE, PYTEST_PASS_COUNT_RE);
+  if (pytestLine === false) return false;
+
+  if (jestVitest === true || pytestBanner === true || pytestLine === true) return true;
+  if (TEST_PASS_RES.some((re) => re.test(text))) return true;
   return undefined;
 }
 
-/** Only explicit exit status counts; arbitrary text saying "error" is not enough. */
+const EXIT_CODE_RE = /(?:process\s+)?exit(?:ed with)?\s+code\s*:?\s*(-?\d+)/gi;
+
+/** Only the last explicit exit status counts; arbitrary text saying "error" is not enough. */
 export function commandOutcome(text: string): boolean | undefined {
-  const match = text.match(/(?:process\s+)?exit(?:ed with)?\s+code\s*:?\s*(-?\d+)/i);
-  return match ? Number(match[1]) === 0 : undefined;
+  let last: RegExpExecArray | undefined;
+  for (const match of text.matchAll(EXIT_CODE_RE)) last = match;
+  return last ? Number(last[1]) === 0 : undefined;
 }

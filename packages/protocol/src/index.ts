@@ -1,6 +1,6 @@
 // Shared contract between land-daemon and the office client.
 
-export type Source = 'claude' | 'codex' | 'antigravity' | 'demo';
+export type Source = 'claude' | 'codex' | 'antigravity' | 'gemini' | 'ollama' | 'demo';
 
 /** What the agent is doing right now; each activity maps to a zone of the office. */
 export type Activity =
@@ -50,7 +50,9 @@ export interface LogEntry {
   text: string;
 }
 
-export type Executor = 'claude' | 'codex' | 'antigravity';
+export type Executor = 'claude' | 'codex' | 'antigravity' | 'gemini' | 'ollama';
+
+export const EXECUTOR_IDS: Executor[] = ['claude', 'codex', 'antigravity', 'gemini', 'ollama'];
 
 /** read: may look but not change anything; write: may edit files inside the project folder. */
 export type Access = 'read' | 'write';
@@ -89,6 +91,18 @@ export interface Task {
   agentId?: string;
   /** Final answer, or the error that stopped the run (within the CLI capture limit). */
   result?: string;
+  /** Short preview of the final answer for list cards before loading the full result. */
+  resultPreview?: string;
+  /** Full byte/character length of the stored result when captured separately. */
+  resultSize?: number;
+  /** True when the stored result exceeded the capture limit and was truncated. */
+  resultTruncated?: boolean;
+  /** Current streaming phase or status hint reported by the runner. */
+  streamStatus?: string;
+  /** Warnings reported while starting or verifying MCP helpers for this run. */
+  mcpWarnings?: string[];
+  /** True while the task is waiting in the concurrency queue before launch. */
+  queued?: boolean;
   /** This task continues an earlier one in the same agent session (a reply to the agent). */
   continues?: string;
   /** A cancel was not confirmed: processes this run started may still be at work in its session. */
@@ -104,6 +118,8 @@ export interface NewTask {
   model: string;
   effort?: string;
   access: Access;
+  /** Optional relative or validated absolute file paths attached to the task prompt. */
+  attachments?: string[];
 }
 
 /** author does the task, reviewers check it read-only, the finisher (the author again) wraps up. */
@@ -215,7 +231,8 @@ export type ServerMessage =
   | { type: 'collabs'; collabs: Collaboration[] }
   | { type: 'collab'; collab: Collaboration }
   | { type: 'error'; message: string }
-  | ServerMessage15;
+  | ServerMessage15
+  | ServerMessage20;
 
 export type ClientMessage =
   | { type: 'updates.check' }
@@ -238,15 +255,32 @@ export type ClientMessage =
   | { type: 'task.reply'; taskId: string; prompt: string; access: Access; model?: string; effort?: string; requestId?: string }
   /** Save a task's full answer into its project folder (a path inside the task's folder). */
   | { type: 'artifact.save'; taskId: string; path: string; format?: 'md' | 'txt'; requestId?: string }
-  | ClientMessage15;
+  | ClientMessage15
+  | ClientMessage20;
 
 export const DAEMON_PORT = 4317;
 
 export interface ModelInfo {
   /** Character the office draws for this model. */
-  kind: 'opus' | 'sonnet' | 'haiku' | 'fable' | 'claude' | 'sol' | 'terra' | 'luna' | 'astra' | 'reviewer' | 'codex' | 'antigravity' | 'demo';
+  kind: 'opus' | 'sonnet' | 'haiku' | 'fable' | 'claude' | 'sol' | 'terra' | 'luna' | 'astra' | 'reviewer' | 'codex' | 'antigravity' | 'gemini' | 'ollama' | 'demo';
   /** Human name, e.g. "Sonnet 5.5" or "GPT-6.1 Terra". */
   label: string;
+}
+
+function formatGeminiLabel(model: string): string {
+  const m = model.toLowerCase();
+  const gem = m.match(/^gemini-(\d+(?:\.\d+)?)(?:-(pro|flash|flash-lite|ultra|nano))?$/);
+  if (!gem) return model || 'Gemini';
+  const tier = gem[2]
+    ? ` ${gem[2].split('-').map((part) => part[0].toUpperCase() + part.slice(1)).join(' ')}`
+    : '';
+  return `Gemini ${gem[1]}${tier}`;
+}
+
+function formatOllamaLabel(model?: string): string {
+  const trimmed = (model ?? '').trim();
+  if (!trimmed) return 'Ollama';
+  return trimmed.endsWith(':latest') ? trimmed.slice(0, -':latest'.length) || 'Ollama' : trimmed;
 }
 
 /**
@@ -269,8 +303,13 @@ export function describeModel(source: Source, model?: string): ModelInfo {
     const name = tier ? ` ${tier[0].toUpperCase()}${tier.slice(1)}` : '';
     return { kind: tier ?? 'codex', label: `GPT-${gpt[1]}${name}` };
   }
+  const reasoning = m.match(/^(o3(?:-mini|-pro)?|o4-mini)$/);
+  if (reasoning) return { kind: 'codex', label: reasoning[1] };
+  if (m === 'codex-mini' || m === 'codex-mini-latest') return { kind: 'codex', label: 'Codex Mini' };
   // Antigravity does not reliably name its model in the transcript; never guess one.
   if (source === 'antigravity') return { kind: 'antigravity', label: model || 'Antigravity' };
+  if (source === 'gemini') return { kind: 'gemini', label: formatGeminiLabel(model ?? '') };
+  if (source === 'ollama') return { kind: 'ollama', label: formatOllamaLabel(model) };
   if (source === 'claude') return { kind: 'claude', label: model || 'Claude' };
   return { kind: 'codex', label: model || 'Codex' };
 }
@@ -343,6 +382,8 @@ export const ALLOWED_CLI_FLAGS: Record<Executor, string[]> = {
   claude: ['--verbose', '--fallback-model', '--max-turns'],
   codex: ['--search', '--oss'],
   antigravity: ['--verbose', '--no-color'],
+  gemini: ['--debug'],
+  ollama: [],
 };
 
 export type McpId = 'markitdown' | 'context-budget' | 'strategic-compact' | 'agentic-shield';
@@ -493,8 +534,10 @@ export interface LandSettings {
     residents: 'on' | 'calm' | 'off';
     soundOnFinish: boolean;
     browserNotifications: boolean;
+    onboardingDone?: boolean;
+    completedTasksCount?: number;
   };
-  providers: Record<Executor, { pathOverride?: string }>;
+  providers: Record<Executor, { pathOverride?: string; baseUrl?: string }>;
   mcp: { enabled: Record<McpId, boolean>; compactThresholdChars: number };
   teams: { maxConcurrentTasks: number; artifactsDir: string; autosaveDrafts: boolean; captureLimitChars: number };
   security: { shieldEnabled: boolean };
@@ -502,11 +545,13 @@ export interface LandSettings {
 
 export const DEFAULT_SETTINGS: LandSettings = {
   general: { theme: 'system', uiScale: 1, fps: 60, backgroundPowerSave: true, residents: 'on', soundOnFinish: false, browserNotifications: false },
-  providers: { claude: {}, codex: {}, antigravity: {} },
+  providers: { claude: {}, codex: {}, antigravity: {}, gemini: {}, ollama: { baseUrl: 'http://127.0.0.1:11434' } },
   mcp: { enabled: { markitdown: true, 'context-budget': true, 'strategic-compact': true, 'agentic-shield': true }, compactThresholdChars: 300_000 },
   teams: { maxConcurrentTasks: 3, artifactsDir: '', autosaveDrafts: true, captureLimitChars: 400_000 },
   security: { shieldEnabled: true },
 };
+
+export type ProviderAuthState = 'authenticated' | 'unauthenticated' | 'unknown';
 
 export interface ProviderInfo {
   executor: Executor;
@@ -515,6 +560,9 @@ export interface ProviderInfo {
   path?: string;
   version?: string;
   note?: string;
+  auth?: ProviderAuthState;
+  authDetail?: string;
+  capabilities?: string[];
 }
 
 /** An agent CLI the «Сканер» found on disk. */
@@ -547,7 +595,7 @@ export interface ConversationMeta {
 
 export interface BackupFile {
   format: 'land-backup';
-  version: '1.5';
+  version: '1.5' | '2.0';
   exportedAt: number;
   settings: LandSettings;
   agents: AgentProfile[];
@@ -574,21 +622,34 @@ export type ServerMessage15 =
 export type ClientMessage15 =
   | { type: 'models.rescan' }
   | { type: 'agents.save'; agent: AgentProfileDraft; requestId?: string }
-  | { type: 'agents.delete'; id: string }
-  | { type: 'agents.duplicate'; id: string }
+  | { type: 'agents.delete'; id: string; requestId?: string }
+  | { type: 'agents.duplicate'; id: string; requestId?: string }
   | { type: 'settings.update'; patch: DeepPartial<LandSettings>; requestId?: string }
-  | { type: 'mcp.install'; id: McpId }
+  | { type: 'mcp.install'; id: McpId; requestId?: string }
   | { type: 'team.start'; run: NewTeamRun; requestId?: string }
   | { type: 'team.resume'; id: string; fromStep: number; override?: Partial<Pick<TeamStepSpec, 'executor' | 'model' | 'effort'>>; requestId?: string }
   | { type: 'team.stop'; id: string }
   | { type: 'preset.save'; preset: WorkflowPreset; requestId?: string }
-  | { type: 'preset.delete'; id: string }
+  | { type: 'preset.delete'; id: string; requestId?: string }
   | { type: 'conversation.meta'; meta: ConversationMeta }
   | { type: 'doctor.run' }
   | { type: 'doctor.fix'; id: string }
   /** Search the disk for agent CLIs; with `apply`, set pathOverride for providers that do not work now. */
-  | { type: 'providers.scan'; apply?: boolean }
+  | { type: 'providers.scan'; apply?: boolean; requestId?: string }
   | { type: 'backup.export'; requestId: string }
   | { type: 'backup.import'; requestId: string; backup: BackupFile }
   | { type: 'token.rotate'; requestId?: string }
   | { type: 'cache.clear'; requestId?: string };
+
+// ───────────────────────── land.inc 2.0 ─────────────────────────
+
+export type ServerMessage20 =
+  | { type: 'task:result'; requestId: string; taskId: string; text?: string; error?: string }
+  | { type: 'pong'; ts: number }
+  | { type: 'task:stream:status'; taskId: string; status: string };
+
+export type ClientMessage20 =
+  | { type: 'task.result.get'; requestId: string; taskId: string }
+  | { type: 'ping'; ts: number }
+  | { type: 'onboarding.complete'; requestId?: string }
+  | { type: 'agents.import'; agent: AgentProfileDraft; requestId?: string };

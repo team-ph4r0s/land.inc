@@ -1,0 +1,147 @@
+land.inc: Attribution and Legal Notice
+SPDX-License-Identifier: GPL-3.0-or-later
+
+================================================================================
+English
+================================================================================
+
+Project:             land.inc
+Copyright:           Copyright (c) 2025-2026 Pharos Team (team-ph4r0s)
+Original repository: https://github.com/team-ph4r0s/land.inc
+Authors/maintainers: Pharos Team (team-ph4r0s): ghostoftheeleven, Johnny-Wickky
+Support / donations: https://app.lava.top/pharosteam
+License:             GNU General Public License v3.0 or later (GPL-3.0-or-later)
+                     with Additional Terms under Section 7(b) of GPLv3
+
+This software is distributed under the GNU General Public License, version 3
+or (at your option) any later version, together with the Additional Terms under
+Section 7(b) reproduced at the end of the LICENSE file.
+
+Requirements for forks, mirrors, and modified distributions
+
+If you fork, mirror, modify, repackage, or redistribute land.inc or any work
+derived from it (in source or binary form), you must preserve the original
+attribution notices listed above in all of the following places:
+
+1. NOTICE file
+   Include this NOTICE file intact alongside LICENSE in every source and
+   binary distribution.
+
+2. README and project documentation
+   Credit land.inc as the original project, list the original authors
+   Pharos Team (team-ph4r0s): ghostoftheeleven, Johnny-Wickky, link to the
+   original repository https://github.com/team-ph4r0s/land.inc, and preserve
+   the support/donation link https://app.lava.top/pharosteam.
+
+3. UI About dialog and Appropriate Legal Notices
+   If your distribution provides a graphical or interactive user interface,
+   keep the original project name, copyright notice, author nicknames,
+   original repository URL, GPL-3.0-or-later license reference, and support
+   link https://app.lava.top/pharosteam visible in the About dialog, the legal
+   section of Settings, or the application footer.
+
+4. Source file license headers
+   Retain existing copyright statements, the SPDX license identifier
+   (GPL-3.0-or-later), and references to the Section 7(b) Additional Terms in
+   original and modified source files.
+
+5. Marking modifications and origin
+   Clearly identify modified versions and forks as changed from the original
+   project (for example, in the changelog, README, or About dialog). Do not
+   misrepresent a fork or derivative work as an official release of
+   Pharos Team (team-ph4r0s).
+
+6. Adding your own details and GPLv3 freedom
+   You may add your own author credits, repository URL, and donation link
+   alongside the original notices, provided the original notices are not
+   removed, obscured, or replaced. Keeping the original donation link is an
+   informational attribution notice only: it imposes no fee or payment
+   obligation and does not limit copying, modification, redistribution, or
+   commercial use under the GNU GPLv3.
+
+Third-party components
+
+External libraries and runtime dependencies referenced by this project remain
+under the licenses granted by their respective copyright holders.
+
+================================================================================
+Русский
+================================================================================
+
+Проект:                   land.inc
+Авторское право:          Copyright (c) 2025-2026 Pharos Team (team-ph4r0s)
+Оригинальный репозиторий: https://github.com/team-ph4r0s/land.inc
+Авторы и сопровождающие:  Pharos Team (team-ph4r0s): ghostoftheeleven, Johnny-Wickky
+Поддержать проект:        https://app.lava.top/pharosteam
+Лицензия:                 GNU General Public License v3.0 или более поздняя
+                          (GPL-3.0-or-later) с дополнительными условиями по
+                          разделу 7(b) GPLv3
+
+Программное обеспечение распространяется по лицензии GNU General Public License
+версии 3 или (по вашему выбору) любой более поздней версии с дополнительными
+условиями по разделу 7(b), приведёнными в конце файла LICENSE.
+
+Требования для форков, зеркал и модифицированных сборок
+
+При создании форка, зеркала, модификации, перепаковки или повторном
+распространении land.inc и производных работ (в виде исходного кода или
+собранных пакетов) необходимо сохранять указанные выше уведомления об
+авторстве во всех перечисленных ниже местах:
+
+1. Файл NOTICE
+   Сохраняйте данный файл целиком рядом с файлом LICENSE во всех исходных и
+   бинарных дистрибутивах.
+
+2. README и документация проекта
+   Указывайте land.inc как оригинальный проект, авторов
+   Pharos Team (team-ph4r0s): ghostoftheeleven, Johnny-Wickky, ссылку на
+   оригинальный репозиторий https://github.com/team-ph4r0s/land.inc и ссылку
+   для поддержки проекта https://app.lava.top/pharosteam.
+
+3. Окно «О программе» и правовые уведомления в интерфейсе
+   Если ваша сборка включает графический или интерактивный пользовательский
+   интерфейс, сохраняйте название оригинального проекта, строку авторских прав,
+   никнеймы авторов, ссылку на репозиторий, указание лицензии GPL-3.0-or-later
+   и ссылку для поддержки https://app.lava.top/pharosteam в разделе
+   «О программе», правовом блоке настроек или нижней панели приложения.
+
+4. Заголовки исходных файлов
+   Не удаляйте уведомления об авторских правах, идентификатор
+   SPDX-License-Identifier: GPL-3.0-or-later и упоминание дополнительных
+   условий по разделу 7(b) в оригинальных и изменённых файлах.
+
+5. Обозначение изменений и происхождения
+   Явно указывайте, что форк или модифицированная сборка изменены относительно
+   оригинального проекта (например, в списке изменений, README или окне
+   «О программе»). Не выдавайте форк или производную работу за официальный
+   релиз Pharos Team (team-ph4r0s).
+
+6. Собственные ссылки и свободы GPLv3
+   Вы вправе добавлять собственные контакты, адрес репозитория и ссылку для
+   пожертвований рядом с оригинальными уведомлениями, не удаляя, не скрывая и
+   не подменяя их. Сохранение оригинальной ссылки для поддержки носит
+   информационный характер в рамках атрибуции: оно не вводит платы за
+   использование и не ограничивает копирование, изменение, распространение или
+   коммерческое применение по условиям GNU GPLv3.
+
+Сторонние компоненты
+
+Сторонние библиотеки и зависимости проекта распространяются на условиях
+лицензий соответствующих правообладателей.
+
+================================================================================
+Suggested Attribution Snippet (for forks and derivative works)
+================================================================================
+
+Based on land.inc by Pharos Team (team-ph4r0s): ghostoftheeleven, Johnny-Wickky
+Original repository: https://github.com/team-ph4r0s/land.inc
+Support the original project: https://app.lava.top/pharosteam
+License: GNU GPL-3.0-or-later with Section 7(b) Additional Terms
+
+Suggested source file header:
+
+  // Copyright (c) 2025-2026 Pharos Team (team-ph4r0s): ghostoftheeleven, Johnny-Wickky
+  // SPDX-License-Identifier: GPL-3.0-or-later
+  // Original repository: https://github.com/team-ph4r0s/land.inc
+  // Support: https://app.lava.top/pharosteam
+  // Subject to GPLv3 Section 7(b) Additional Terms (see LICENSE and NOTICE).

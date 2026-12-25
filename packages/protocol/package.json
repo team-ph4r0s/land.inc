@@ -2,5 +2,16 @@
   "name": "@land/protocol",
   "private": true,
   "type": "module",
+  "license": "GPL-3.0-or-later",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/team-ph4r0s/land.inc.git",
+    "directory": "packages/protocol"
+  },
+  "homepage": "https://github.com/team-ph4r0s/land.inc#readme",
+  "funding": {
+    "type": "lava.top",
+    "url": "https://app.lava.top/pharosteam"
+  },
   "exports": { ".": "./src/index.ts" }
 }

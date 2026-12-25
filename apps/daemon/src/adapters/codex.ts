@@ -1,16 +1,23 @@
 import { readdirSync, statSync, existsSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, join } from 'node:path';
+import { basename, join, resolve, win32 } from 'node:path';
 import type { Store } from '../store.ts';
 import { JsonlTail } from '../tail.ts';
 import { clip, commandOutcome, describeTool, testOutcome } from '../activity.ts';
 
 const RECENT_MS = 45 * 60_000;
+const EVICT_AFTER_MS = 6 * 60 * 60_000;
 const POLL_MS = 1_500;
 const DISCOVER_MS = 5_000;
 
+interface KnownRollout {
+  path: string;
+  title?: string;
+}
+
 interface Tracked {
   tail: JsonlTail;
+  path: string;
   id: string;
   title?: string;
   titled: boolean;
@@ -19,9 +26,19 @@ interface Tracked {
   fresh: boolean;
   /** Imported history, hidden until the thread gets new activity. */
   muted?: Rec;
+  lastSeen: number;
 }
 
 type Rec = Record<string, unknown>;
+
+function canonicalPath(p: string): string {
+  const resolved = resolve(p);
+  return process.platform === 'win32' || process.platform === 'darwin' ? resolved.toLowerCase() : resolved;
+}
+
+function projectName(path: string): string {
+  return (path.includes('\\') ? win32.basename(path) : basename(path)) || path;
+}
 
 /**
  * Codex (CLI and desktop app) writes each thread as a "rollout" JSONL under
@@ -31,8 +48,10 @@ type Rec = Record<string, unknown>;
 export class CodexAdapter {
   private home = process.env.CODEX_HOME ?? join(homedir(), '.codex');
   private files = new Map<string, Tracked>();
-  private known = new Map<string, { title?: string }>();
+  private known = new Map<string, KnownRollout>();
   private lastDiscover = 0;
+  private polling = false;
+  private watching = false;
 
   private store: Store;
 
@@ -42,58 +61,109 @@ export class CodexAdapter {
 
   start(): void {
     if (!existsSync(this.home)) {
-      console.log(`[codex] ${this.home} не найден — Codex не установлен?`);
-      return;
+      console.log(`[codex] ${this.home} пока не найден, буду проверять автоматически`);
+    } else {
+      this.watching = true;
+      console.log(`[codex] слежу за ${this.home}`);
     }
-    console.log(`[codex] слежу за ${this.home}`);
     void this.poll();
     setInterval(() => void this.poll(), POLL_MS).unref();
   }
 
   private async poll(): Promise<void> {
-    const now = Date.now();
-    if (now - this.lastDiscover > DISCOVER_MS) {
-      this.lastDiscover = now;
-      await this.discover(now);
-    }
-    for (const t of this.files.values()) {
-      const recs = t.tail.read() as Rec[];
-      if (!recs.length) continue;
-      if (t.fresh) {
-        t.fresh = false;
-        if (looksImported(recs)) {
-          t.muted = recs[0];
-          continue;
+    if (this.polling) return;
+    this.polling = true;
+    try {
+      const now = Date.now();
+      if (!this.watching && existsSync(this.home)) {
+        this.watching = true;
+        console.log(`[codex] найден ${this.home}, начинаю следить`);
+      }
+      if (now - this.lastDiscover > DISCOVER_MS) {
+        this.lastDiscover = now;
+        await this.discover(now);
+      }
+      for (const t of this.files.values()) {
+        const recs = t.tail.read() as Rec[];
+        if (!recs.length) continue;
+        t.lastSeen = now;
+        if (t.fresh) {
+          t.fresh = false;
+          if (looksImported(recs)) {
+            t.muted = recs[0];
+            continue;
+          }
         }
+        if (t.muted) {
+          // The user picked up an imported thread in Codex: it is a real agent now.
+          this.apply(t, { ...t.muted, timestamp: recs[0].timestamp });
+          t.muted = undefined;
+        }
+        for (const rec of recs) this.apply(t, rec);
       }
-      if (t.muted) {
-        // The user picked up an imported thread in Codex: it is a real agent now.
-        this.apply(t, { ...t.muted, timestamp: recs[0].timestamp });
-        t.muted = undefined;
-      }
-      for (const rec of recs) this.apply(t, rec);
+    } catch (err) {
+      console.error('[codex] poll error:', err);
+    } finally {
+      this.polling = false;
     }
   }
 
   private async discover(now: number): Promise<void> {
-    for (const [path, info] of await this.fromDatabase(now)) this.known.set(path, info);
-    for (const path of walkRollouts(join(this.home, 'sessions'))) if (!this.known.has(path)) this.known.set(path, {});
+    for (const [key, info] of await this.fromDatabase(now)) this.known.set(key, info);
+    for (const path of walkRollouts(join(this.home, 'sessions'))) {
+      const key = canonicalPath(path);
+      if (!this.known.has(key)) this.known.set(key, { path });
+    }
 
-    for (const [path, info] of this.known) {
-      if (this.files.has(path)) continue;
+    for (const [key, info] of this.known) {
+      if (this.files.has(key)) continue;
+      let mtime: number;
       try {
-        if (now - statSync(path).mtimeMs > RECENT_MS) continue;
+        mtime = statSync(info.path).mtimeMs;
       } catch {
+        this.known.delete(key);
         continue;
       }
-      const id = 'codex:' + (basename(path, '.jsonl').match(/[0-9a-f-]{36}$/i)?.[0] ?? basename(path));
-      this.files.set(path, { tail: new JsonlTail(path), id, title: info.title, titled: !!info.title, fresh: true });
+      if (now - mtime > EVICT_AFTER_MS) {
+        this.known.delete(key);
+        continue;
+      }
+      if (now - mtime > RECENT_MS) continue;
+      const id = 'codex:' + (basename(info.path, '.jsonl').match(/[0-9a-f-]{36}$/i)?.[0] ?? basename(info.path));
+      this.files.set(key, {
+        tail: new JsonlTail(info.path),
+        path: info.path,
+        id,
+        title: info.title,
+        titled: !!info.title,
+        fresh: true,
+        lastSeen: mtime,
+      });
+    }
+
+    this.evict(now);
+  }
+
+  private evict(now: number): void {
+    for (const [key, tracked] of this.files) {
+      let mtime: number;
+      try {
+        mtime = statSync(tracked.path).mtimeMs;
+      } catch {
+        this.files.delete(key);
+        this.known.delete(key);
+        continue;
+      }
+      if (now - tracked.lastSeen > EVICT_AFTER_MS && now - mtime > EVICT_AFTER_MS) {
+        this.files.delete(key);
+        this.known.delete(key);
+      }
     }
   }
 
   /** Recently updated threads from the Codex state database, if node:sqlite is available. */
-  private async fromDatabase(now: number): Promise<Map<string, { title?: string }>> {
-    const out = new Map<string, { title?: string }>();
+  private async fromDatabase(now: number): Promise<Map<string, KnownRollout>> {
+    const out = new Map<string, KnownRollout>();
     let files: string[];
     try {
       files = readdirSync(this.home).filter((f) => /^state_\d+\.sqlite$/.test(f));
@@ -109,11 +179,19 @@ export class CodexAdapter {
     for (const f of files) {
       try {
         const db = new sqlite.DatabaseSync(join(this.home, f), { readOnly: true });
-        const rows = db.prepare('SELECT rollout_path, title, updated_at FROM threads WHERE archived = 0').all() as Rec[];
-        db.close();
-        for (const r of rows) {
-          const updated = Number(r.updated_at) < 1e12 ? Number(r.updated_at) * 1000 : Number(r.updated_at);
-           if (now - updated < RECENT_MS && r.rollout_path) out.set(String(r.rollout_path), { title: typeof r.title === 'string' ? r.title : undefined });
+        try {
+          db.exec('PRAGMA busy_timeout = 1000');
+          const rows = db.prepare('SELECT rollout_path, title, updated_at FROM threads WHERE archived = 0').all() as Rec[];
+          for (const r of rows) {
+            const rawUpdated = Number(r.updated_at);
+            const updated = rawUpdated < 1e12 ? rawUpdated * 1000 : rawUpdated;
+            if (Number.isFinite(updated) && now - updated < RECENT_MS && r.rollout_path) {
+              const rawPath = String(r.rollout_path);
+              out.set(canonicalPath(rawPath), { path: rawPath, title: typeof r.title === 'string' ? r.title : undefined });
+            }
+          }
+        } finally {
+          db.close();
         }
       } catch {
         // Schema changed or the database is locked; the sessions folder scan still works.
@@ -198,21 +276,26 @@ export class CodexAdapter {
           // not JSON: leave the input empty
         }
         const name = typeof p.name === 'string' ? p.name : 'tool';
+        const callId = typeof p.call_id === 'string' ? p.call_id : undefined;
         const { activity, detail, test } = describeTool(name, input);
-        return this.store.tool(id, name, activity, detail, at, test);
+        return this.store.tool(id, name, activity, detail, at, test, callId);
       }
       case 'local_shell_call': {
         const action = asRecord(p.action);
+        const callId = typeof p.call_id === 'string' ? p.call_id : undefined;
         const { activity, detail } = describeTool('local_shell', { command: action.command });
-        return this.store.tool(id, 'local_shell', activity, detail, at);
+        return this.store.tool(id, 'local_shell', activity, detail, at, false, callId);
       }
       case 'web_search_call': {
         const query = asRecord(p.action).query;
-        return this.store.tool(id, 'web_search', 'web', `Гуглит «${clip(typeof query === 'string' ? query : '', 40)}»`, at);
+        const callId = typeof p.call_id === 'string' ? p.call_id : undefined;
+        return this.store.tool(id, 'web_search', 'web', `Гуглит «${clip(typeof query === 'string' ? query : '', 40)}»`, at, false, callId);
       }
       case 'function_call_output':
-      case 'custom_tool_call_output':
-        return this.store.toolDone(id, at, commandOutcome(outputText(p.output)) ?? testOutcome(outputText(p.output)));
+      case 'custom_tool_call_output': {
+        const callId = typeof p.call_id === 'string' ? p.call_id : undefined;
+        return this.store.toolDone(id, at, commandOutcome(outputText(p.output)) ?? testOutcome(outputText(p.output)), callId);
+      }
     }
   }
 }
@@ -221,7 +304,7 @@ function contextPatch(p: Rec): Parameters<Store['update']>[1] {
   const patch: Parameters<Store['update']>[1] = { source: 'codex' };
   if (typeof p.cwd === 'string') {
     patch.cwd = p.cwd;
-    patch.project = basename(p.cwd);
+    patch.project = projectName(p.cwd);
   }
   // The model can change between turns, so every turn_context updates it.
   if (typeof p.model === 'string') {
@@ -262,16 +345,20 @@ function wakesAgent(rec: Rec): boolean {
 
 /**
  * Codex Desktop can import other agents' history (e.g. Claude Code sessions):
- * such a rollout is written in one go, whole turns within a few milliseconds,
- * while a real turn takes seconds.
+ * such a rollout is marked as imported or packs multiple whole turns inside
+ * a few milliseconds, while a single fast real turn should still appear.
  */
 function looksImported(recs: Rec[]): boolean {
   if (recs[0]?.type !== 'session_meta') return false;
+  if (asRecord(recs[0].payload).source === 'import') return true;
   const start = Date.parse(typeof recs[0].timestamp === 'string' ? recs[0].timestamp : '');
   const last = recs[recs.length - 1];
   const end = Date.parse(typeof last.timestamp === 'string' ? last.timestamp : '');
-  const completed = recs.some((r) => r.type === 'event_msg' && asRecord(r.payload).type === 'task_complete');
-  return completed && end - start < 1_500;
+  let completedTurns = 0;
+  for (const r of recs) {
+    if (r.type === 'event_msg' && asRecord(r.payload).type === 'task_complete') completedTurns++;
+  }
+  return completedTurns >= 2 && Number.isFinite(start) && Number.isFinite(end) && end - start >= 0 && end - start < 200;
 }
 
 function asRecord(value: unknown): Rec { return value && typeof value === 'object' && !Array.isArray(value) ? value as Rec : {}; }

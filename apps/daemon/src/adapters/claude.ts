@@ -1,12 +1,13 @@
 import { readdirSync, readFileSync, statSync, existsSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, join } from 'node:path';
+import { basename, join, win32 } from 'node:path';
 import type { Store } from '../store.ts';
 import { JsonlTail } from '../tail.ts';
 import { clip, describeTool } from '../activity.ts';
 
 /** Sessions untouched for longer than this are not brought into the office. */
 const RECENT_MS = 45 * 60_000;
+const EVICT_AFTER_MS = 6 * 60 * 60_000;
 const POLL_MS = 1_000;
 
 interface Tracked {
@@ -16,6 +17,8 @@ interface Tracked {
   /** Last known title, to bring back an agent that left after a quiet spell. */
   title?: string;
   titled: boolean;
+  sidechainTitled?: boolean;
+  lastSeen: number;
 }
 
 type Rec = Record<string, unknown>;
@@ -28,6 +31,7 @@ type Rec = Record<string, unknown>;
 export class ClaudeAdapter {
   private root: string;
   private files = new Map<string, Tracked>();
+  private watching = false;
 
   private store: Store;
 
@@ -39,17 +43,24 @@ export class ClaudeAdapter {
 
   start(): void {
     if (!existsSync(this.root)) {
-      console.log(`[claude] ${this.root} не найден — Claude Code не установлен?`);
-      return;
+      console.log(`[claude] ${this.root} пока не найден, буду проверять автоматически`);
+    } else {
+      this.watching = true;
+      console.log(`[claude] слежу за ${this.root}`);
     }
-    console.log(`[claude] слежу за ${this.root}`);
     this.poll();
     setInterval(() => this.poll(), POLL_MS).unref();
   }
 
   private poll(): void {
     const now = Date.now();
+    if (!this.watching && existsSync(this.root)) {
+      this.watching = true;
+      console.log(`[claude] найден ${this.root}, начинаю следить`);
+    }
+    const discovered = new Set<string>();
     for (const path of this.discover()) {
+      discovered.add(path);
       let tracked = this.files.get(path);
       if (!tracked) {
         let mtime: number;
@@ -59,9 +70,30 @@ export class ClaudeAdapter {
           continue;
         }
         if (now - mtime > RECENT_MS) continue;
-        tracked = this.track(path);
+        tracked = this.track(path, mtime);
       }
-      for (const rec of tracked.tail.read()) this.apply(tracked, rec as Rec);
+      const recs = tracked.tail.read() as Rec[];
+      if (recs.length) tracked.lastSeen = now;
+      for (const rec of recs) this.apply(tracked, rec);
+    }
+    this.evict(now, discovered);
+  }
+
+  private evict(now: number, discovered: Set<string>): void {
+    for (const [path, tracked] of this.files) {
+      if (!discovered.has(path)) {
+        this.files.delete(path);
+        continue;
+      }
+      if (now - tracked.lastSeen <= EVICT_AFTER_MS) continue;
+      let mtime: number;
+      try {
+        mtime = statSync(path).mtimeMs;
+      } catch {
+        this.files.delete(path);
+        continue;
+      }
+      if (now - mtime > EVICT_AFTER_MS) this.files.delete(path);
     }
   }
 
@@ -79,21 +111,21 @@ export class ClaudeAdapter {
     }
   }
 
-  private track(path: string): Tracked {
+  private track(path: string, mtime = Date.now()): Tracked {
     const name = basename(path, '.jsonl');
     const isSub = basename(join(path, '..')) === 'subagents';
     let tracked: Tracked;
     if (isSub) {
       const sessionId = basename(join(path, '..', '..'));
-      tracked = { tail: new JsonlTail(path), id: `${sessionId}:${name}`, parentId: sessionId, titled: false };
+      tracked = { tail: new JsonlTail(path), id: `${sessionId}:${name}`, parentId: sessionId, titled: false, lastSeen: mtime };
       const meta = readMeta(path.replace(/\.jsonl$/, '.meta.json'));
       if (meta) {
-        this.store.update(tracked.id, { source: 'claude', parentId: sessionId, title: meta });
+        this.store.update(tracked.id, { source: 'claude', parentId: sessionId, title: meta }, mtime);
         tracked.title = meta;
         tracked.titled = true;
       }
     } else {
-      tracked = { tail: new JsonlTail(path), id: name, titled: false };
+      tracked = { tail: new JsonlTail(path), id: name, titled: false, lastSeen: mtime };
     }
     this.files.set(path, tracked);
     return tracked;
@@ -108,29 +140,30 @@ export class ClaudeAdapter {
       parentId = t.id;
       id = `${t.id}:sidechain`;
     }
+    const isMain = id === t.id;
 
     if (rec.type === 'custom-title' || rec.type === 'agent-name' || rec.type === 'summary') {
       const title = rec.customTitle ?? rec.agentName ?? rec.summary;
-      if (typeof title === 'string' && !t.parentId) {
+      if (typeof title === 'string' && !t.parentId && isMain) {
         t.title = clip(title, 48);
-        this.store.update(id, { source: 'claude', title: t.title });
+        this.store.update(id, { source: 'claude', title: t.title }, at);
         t.titled = true;
       }
       return;
     }
     if (rec.type !== 'user' && rec.type !== 'assistant') return;
 
-    const patch: Parameters<Store['update']>[1] = { source: 'claude', parentId };
+    const patch: Parameters<Store['update']>[1] = { source: 'claude', ...(parentId ? { parentId } : {}) };
     if (typeof rec.cwd === 'string') {
       patch.cwd = rec.cwd;
-      patch.project = basename(rec.cwd);
+      patch.project = projectName(rec.cwd);
     }
     const message = asRec(rec.message);
     if (typeof message.model === 'string' && !message.model.startsWith('<')) patch.model = message.model;
     if (typeof rec.effort === 'string') patch.effort = rec.effort;
     if (!this.store.has(id)) {
       patch.startedAt = at;
-      if (id === t.id && t.title) patch.title = t.title;
+      if (isMain && t.title) patch.title = t.title;
     }
     this.store.update(id, patch, at);
 
@@ -139,17 +172,22 @@ export class ClaudeAdapter {
 
     if (rec.type === 'user') {
       for (const b of blocks) {
-        if (b.type === 'tool_result') this.store.toolDone(id, at, b.is_error !== true);
-        else if (b.type === 'text' && !rec.isMeta && isHumanText(b.text)) {
+        if (b.type === 'tool_result') {
+          const callId = typeof b.tool_use_id === 'string' ? b.tool_use_id : undefined;
+          this.store.toolDone(id, at, b.is_error !== true, callId);
+        } else if (b.type === 'text' && !rec.isMeta && isHumanText(b.text)) {
           if (b.text.startsWith('[Request interrupted')) {
             this.store.turnEnd(id, at);
             continue;
           }
           const isPrompt = !rec.toolUseResult;
-          if (!t.titled && isPrompt) {
-            if (id === t.id) t.title = clip(b.text, 48);
-            this.store.update(id, { source: 'claude', title: clip(b.text, 48) }, at);
+          if (isPrompt && isMain && !t.titled) {
+            t.title = clip(b.text, 48);
+            this.store.update(id, { source: 'claude', title: t.title }, at);
             t.titled = true;
+          } else if (isPrompt && !isMain && !t.sidechainTitled) {
+            this.store.update(id, { source: 'claude', title: clip(b.text, 48) }, at);
+            t.sidechainTitled = true;
           }
           this.store.log(id, { at, kind: 'user', text: b.text });
           if (isPrompt) this.store.newTurn(id, 'Читает задачу', at);
@@ -162,7 +200,8 @@ export class ClaudeAdapter {
     for (const b of blocks) {
       if (b.type === 'tool_use' && typeof b.name === 'string') {
         const { activity, detail, test } = describeTool(b.name, asRec(b.input));
-        this.store.tool(id, b.name, activity, detail, at, test);
+        const callId = typeof b.id === 'string' ? b.id : undefined;
+        this.store.tool(id, b.name, activity, detail, at, test, callId);
       } else if (b.type === 'text' && typeof b.text === 'string' && b.text.trim()) {
         this.store.log(id, { at, kind: 'assistant', text: b.text });
       } else if (b.type === 'thinking') {
@@ -171,6 +210,10 @@ export class ClaudeAdapter {
     }
     if (message.stop_reason === 'end_turn') this.store.turnEnd(id, at);
   }
+}
+
+function projectName(path: string): string {
+  return (path.includes('\\') ? win32.basename(path) : basename(path)) || path;
 }
 
 function isHumanText(text: unknown): text is string {

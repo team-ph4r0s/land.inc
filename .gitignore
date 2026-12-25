@@ -2,7 +2,9 @@ node_modules/
 dist/
 .env
 *.log
-.land-updates/
+*.bak
+*.tmp
+.claude/
+graphify-out/
 .land/
-.land-workspace/
-.land-smoke/
+.land*

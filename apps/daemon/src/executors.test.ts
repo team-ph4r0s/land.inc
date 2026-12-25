@@ -58,26 +58,33 @@ const cleanup = (board: any) => {
 
 test('Claude: print mode, the chosen model and effort, plan for read-only, a known session id', { timeout: 15_000 }, async () => {
   const board = newBoard();
-  const task = await run(board, { prompt: 'Что тут?', cwd, executor: 'claude', model: 'claude-sonnet-5-5', effort: 'high', access: 'read' });
+  const task = await run(board, { prompt: 'Что тут?', cwd, executor: 'claude', model: 'claude-sonnet-4-6', effort: 'high', access: 'read' });
   assert.equal(task.status, 'done');
   const a = args(task);
-  assert.deepEqual([a.print, a.model, a.effort, a.mode], [true, 'claude-sonnet-5-5', 'high', 'plan']);
+  assert.deepEqual([a.print, a.model, a.effort, a.mode], [true, 'claude-sonnet-4-6', 'high', 'plan']);
   assert.equal(a.session, task.agentId); // the office can link the worker before its transcript appears
   assert.match(task.result!, /PROMPT_CHARS 8/); // the prompt went through stdin
 });
 
 test('Claude: write access means acceptEdits', { timeout: 15_000 }, async () => {
-  const task = await run(newBoard(), { prompt: 'Поправь', cwd, executor: 'claude', model: 'claude-haiku-5-5', access: 'write' });
+  const task = await run(newBoard(), { prompt: 'Поправь', cwd, executor: 'claude', model: 'claude-haiku-4-5', access: 'write' });
   assert.equal(args(task).mode, 'acceptEdits');
 });
 
 test('Claude: a lost sign-in fails the task with a hint, and a signed-out CLI is offered as unavailable', { timeout: 15_000 }, async () => {
-  const task = await run(newBoard(), { prompt: '[signed-out]', cwd, executor: 'claude', model: 'claude-haiku-5-5', access: 'read' });
+  const task = await run(newBoard(), { prompt: '[signed-out]', cwd, executor: 'claude', model: 'claude-haiku-4-5', access: 'read' });
   assert.equal(task.status, 'failed');
   assert.match(task.result!, /не авторизован/);
   process.env.FAKE_SIGNED_OUT = '1';
   try {
-    const status = newBoard().config().executors.claude;
+    const executors = fakeExecutors();
+    const claude = executors.find((e) => e.id === 'claude')!;
+    const asyncStatus = await claude.statusAsync!();
+    assert.equal(asyncStatus.available, false);
+    assert.match(asyncStatus.note!, /auth login/);
+    const auth = await claude.checkAuthAsync!();
+    assert.equal(auth.state, 'unauthenticated');
+    const status = new TaskBoard(new Store(), { executors, file: null }).config().executors.claude;
     assert.equal(status.available, false);
     assert.match(status.note!, /auth login/);
   } finally {
@@ -115,7 +122,7 @@ test('Codex: a failed turn and a crashed CLI both fail the task with their reaso
 test('a running writer locks its folder for other writers, not for readers', { timeout: 15_000 }, async () => {
   const board = newBoard();
   try {
-    board.create({ prompt: '[sleep]', cwd, executor: 'claude', model: 'claude-haiku-5-5', access: 'write' });
+    board.create({ prompt: '[sleep]', cwd, executor: 'claude', model: 'claude-haiku-4-5', access: 'write' });
     assert.throws(() => board.create({ prompt: 'тоже пишу', cwd, executor: 'codex', model: 'gpt-fake', access: 'write' }), /уже работает задача с правом записи/);
     const reader = board.create({ prompt: 'только смотрю', cwd, executor: 'codex', model: 'gpt-fake', access: 'read' });
     assert.equal((await settled(board, reader.id)).status, 'done');
@@ -137,7 +144,7 @@ test('a Claude + Codex team runs three real turns: the colleague reviews read-on
       }
     }),
   );
-  team.startTeam({ prompt: 'Почини сборку', cwd, executor: 'claude', model: 'claude-sonnet-5-5', access: 'write' }, [{ executor: 'codex', model: 'gpt-fake' }]);
+  team.startTeam({ prompt: 'Почини сборку', cwd, executor: 'claude', model: 'claude-sonnet-4-6', access: 'write' }, [{ executor: 'codex', model: 'gpt-fake' }]);
   await finished;
   assert.deepEqual(done.map((t) => `${t.executor}:${t.status}`), ['claude:done', 'codex:done', 'claude:done']);
   assert.equal(args(done[0]).mode, 'acceptEdits');
@@ -163,7 +170,7 @@ test('retrying a failed team stop: the old warning goes away, extra clicks wait,
   const kills: ((error?: string) => void)[] = [];
   board.killTree = (_p: unknown, _sync: boolean, onResult: (error?: string) => void) => kills.push(onResult);
   try {
-    const collab = team.startTeam({ prompt: '[sleep]', cwd, executor: 'claude', model: 'claude-haiku-5-5', access: 'read' }, [{ executor: 'codex', model: 'gpt-fake' }]);
+    const collab = team.startTeam({ prompt: '[sleep]', cwd, executor: 'claude', model: 'claude-haiku-4-5', access: 'read' }, [{ executor: 'codex', model: 'gpt-fake' }]);
     const card = () => team.list().find((c) => c.id === collab.id)!;
     await new Promise<void>((r) => board.on('task', (t: Task) => t.status === 'running' && r()));
     team.cancelTeam(collab.id);
@@ -187,7 +194,7 @@ test('retrying a failed team stop: the old warning goes away, extra clicks wait,
 
 test('replying to a Claude agent resumes its session: same worker, the new access, the old conversation', { timeout: 20_000 }, async () => {
   const board = newBoard();
-  const first = await run(board, { prompt: 'Запомни слово', cwd, executor: 'claude', model: 'claude-haiku-5-5', access: 'read' });
+  const first = await run(board, { prompt: 'Запомни слово', cwd, executor: 'claude', model: 'claude-haiku-4-5', access: 'read' });
   const reply = await settled(board, board.reply(first.id, { prompt: 'Какое слово?', access: 'write' }).id);
   assert.equal(reply.status, 'done');
   assert.equal(reply.continues, first.id);
@@ -213,13 +220,13 @@ test('replying to a Codex agent resumes its thread, with the sandbox passed thro
 test('a reply is refused while the agent works, for an unknown session, and twice at once', { timeout: 20_000 }, async () => {
   const board = newBoard() as any;
   try {
-    const busy = board.create({ prompt: '[sleep]', cwd, executor: 'claude', model: 'claude-haiku-5-5', access: 'read' });
+    const busy = board.create({ prompt: '[sleep]', cwd, executor: 'claude', model: 'claude-haiku-4-5', access: 'read' });
     assert.throws(() => board.reply(busy.id, { prompt: 'ну что?', access: 'read' }), /ещё работает/);
     board.tasks.unshift({ id: 'lost', prompt: 'x', cwd, executor: 'codex', model: 'gpt-fake', access: 'read', status: 'failed', createdAt: 1 });
     assert.throws(() => board.reply('lost', { prompt: 'привет', access: 'read' }), /Сессия этого агента неизвестна/);
     assert.throws(() => board.reply('missing', { prompt: 'привет', access: 'read' }), /не найдена/);
     // Two replies to one finished task: the second would interleave in the same session.
-    const done = await run(board, { prompt: 'ok', cwd, executor: 'claude', model: 'claude-haiku-5-5', access: 'read' });
+    const done = await run(board, { prompt: 'ok', cwd, executor: 'claude', model: 'claude-haiku-4-5', access: 'read' });
     board.reply(done.id, { prompt: '[sleep]', access: 'read' });
     assert.throws(() => board.reply(done.id, { prompt: 'ещё', access: 'read' }), /уже отвечает/);
   } finally {
@@ -240,7 +247,7 @@ test('the finisher of a team continues the author session', { timeout: 30_000 },
       }
     }),
   );
-  team.startTeam({ prompt: 'Почини', cwd, executor: 'codex', model: 'gpt-fake', access: 'read' }, [{ executor: 'claude', model: 'claude-haiku-5-5' }]);
+  team.startTeam({ prompt: 'Почини', cwd, executor: 'codex', model: 'gpt-fake', access: 'read' }, [{ executor: 'claude', model: 'claude-haiku-4-5' }]);
   await finished;
   assert.equal(done[2].agentId, done[0].agentId);
   assert.equal(args(done[2]).resume, done[0].agentId!.replace('codex:', ''));
@@ -250,18 +257,18 @@ test('the finisher of a team continues the author session', { timeout: 30_000 },
 
 test('a reply keeps the model and effort of the task unless it picks new ones', { timeout: 20_000 }, async () => {
   const board = newBoard();
-  const first = await run(board, { prompt: 'x', cwd, executor: 'claude', model: 'claude-sonnet-5-5', effort: 'high', access: 'read' });
+  const first = await run(board, { prompt: 'x', cwd, executor: 'claude', model: 'claude-sonnet-4-6', effort: 'high', access: 'read' });
   const same = await settled(board, board.reply(first.id, { prompt: 'y', access: 'read' }).id);
-  assert.deepEqual([same.model, same.effort, args(same).effort], ['claude-sonnet-5-5', 'high', 'high']);
-  const other = await settled(board, board.reply(same.id, { prompt: 'z', access: 'read', model: 'claude-haiku-5-5' }).id);
-  assert.deepEqual([other.model, other.effort], ['claude-haiku-5-5', undefined]); // a new model starts from its default effort
+  assert.deepEqual([same.model, same.effort, args(same).effort], ['claude-sonnet-4-6', 'high', 'high']);
+  const other = await settled(board, board.reply(same.id, { prompt: 'z', access: 'read', model: 'claude-haiku-4-5' }).id);
+  assert.deepEqual([other.model, other.effort], ['claude-haiku-4-5', undefined]); // a new model starts from its default effort
 });
 
 test('a session whose cancel was not confirmed cannot be resumed', { timeout: 20_000 }, async () => {
   const board = newBoard() as any;
   try {
     board.killTree = (_p: unknown, _sync: boolean, onResult: (e?: string) => void) => onResult('Access is denied');
-    const task = board.create({ prompt: '[sleep]', cwd, executor: 'claude', model: 'claude-haiku-5-5', access: 'read' });
+    const task = board.create({ prompt: '[sleep]', cwd, executor: 'claude', model: 'claude-haiku-4-5', access: 'read' });
     await new Promise<void>((r) => board.on('task', (t: Task) => t.status === 'running' && r()));
     board.cancel(task.id);
     const failed = settled(board, task.id);
@@ -276,7 +283,7 @@ test('a session whose cancel was not confirmed cannot be resumed', { timeout: 20
 test('an agent already in the office moves its task tag to the reply', { timeout: 20_000 }, async () => {
   const store = new Store();
   const board = new TaskBoard(store, { executors: fakeExecutors(), file: null });
-  const first = await run(board, { prompt: 'x', cwd, executor: 'claude', model: 'claude-haiku-5-5', access: 'read' });
+  const first = await run(board, { prompt: 'x', cwd, executor: 'claude', model: 'claude-haiku-4-5', access: 'read' });
   // Its transcript put the worker in the office, tagged with the first task.
   store.update(first.agentId!, { source: 'claude', title: 'x' });
   const tag = () => (store.snapshot() as any).agents.find((a: any) => a.id === first.agentId).taskId;

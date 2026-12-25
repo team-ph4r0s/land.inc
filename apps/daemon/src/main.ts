@@ -1,9 +1,11 @@
-import { createServer } from 'node:http';
-import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
-import { mkdirSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { createReadStream, existsSync, readdirSync, realpathSync, statSync } from 'node:fs';
+import { mkdir, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
+import { fileURLToPath } from 'node:url';
 import { WebSocketServer, type WebSocket } from 'ws';
-import { DAEMON_PORT, type ClientMessage, type Executor, type ScanCandidate, type ServerMessage } from '@land/protocol';
+import { DAEMON_PORT, type ClientMessage, type Executor, type ProviderInfo, type ScanCandidate, type ServerMessage } from '@land/protocol';
 import { pickOverrides, scanAgents } from './scanner.ts';
 import { Store } from './store.ts';
 import { ClaudeAdapter } from './adapters/claude.ts';
@@ -13,21 +15,72 @@ import { startDemo } from './demo.ts';
 import { describeTool, needsUser } from './activity.ts';
 import { TaskBoard } from './tasks.ts';
 import { createTeamCoordinator, createTeamRunner } from './team.ts';
-import { FAKE_CODEX_MODELS, fakeExecutors } from './fake-executors.ts';
+import { FAKE_CATALOG_MODELS, fakeExecutors } from './fake-executors.ts';
 import { DnsService, FakeDnsBackend } from './dns.ts';
 import { UpdatesService } from './updates.ts';
 import { AgentService } from './agents.ts';
 import { DoctorService, providerExecutors } from './doctor.ts';
 import { record } from './json-store.ts';
-import { claudeModels, ModelCatalogService } from './model-catalog.ts';
-import { McpService } from './mcp.ts';
+import { ModelCatalogService } from './model-catalog.ts';
+import { attachmentPath, McpService } from './mcp.ts';
+import { cleanupLegacyMcpArtifacts } from './mcp-runtime.ts';
+import { buildMcpLaunchConfig } from './executors/mcp-wire.ts';
 import { ProcessSupervisor } from './process-supervisor.ts';
 import { requestUrl, SessionToken } from './session-token.ts';
 import { LAND_HOME, SettingsService } from './settings.ts';
-import { sanitizeWorkspacePath } from './workspace-path.ts';
+import { isForbiddenPath, sanitizeWorkspacePath } from './workspace-path.ts';
+
+const DEFAULT_OFFICE_PORT = 5173;
+const API_CSP = "default-src 'none'; frame-ancestors 'none'";
+const APP_CSP = "default-src 'self'; connect-src 'self' ws://127.0.0.1:* ws://localhost:* ws://[::1]:*; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; font-src 'self'; frame-ancestors 'none'; base-uri 'self'";
+const WS_SUBPROTOCOL = 'land.v1';
+const WS_TOKEN_PREFIX = 'land-token.';
+const HEARTBEAT_INTERVAL_MS = 25_000;
+const MAX_HOOK_SESSIONS = 64;
+const MAX_COMPLETED_TASKS = 1_000_000;
+const BINARY_DOC_EXT_RE = /\.(docx|pdf|epub|xlsx)$/i;
+const MAX_PRECONVERT_ATTACHMENTS = 16;
+const DIST_ROOT = resolve(fileURLToPath(new URL('../../office/dist', import.meta.url)));
+const DIST_INDEX = join(DIST_ROOT, 'index.html');
+const MIME_TYPES: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.woff2': 'font/woff2',
+  '.json': 'application/json; charset=utf-8',
+  '.ico': 'image/x-icon',
+  '.map': 'application/json; charset=utf-8',
+};
+
+function parsePort(raw: string | undefined, fallback: number, name: string): number {
+  if (raw === undefined) return fallback;
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    throw new Error(`Некорректный порт ${name}: «${trimmed}». Укажите целое число от 1 до 65535.`);
+  }
+  const value = Number(trimmed);
+  if (!Number.isInteger(value) || value < 1 || value > 65535) {
+    throw new Error(`Некорректный порт ${name}: «${trimmed}». Укажите целое число от 1 до 65535.`);
+  }
+  return value;
+}
 
 const args = process.argv.slice(2);
-const port = Number(process.env.LAND_PORT ?? DAEMON_PORT);
+const port = parsePort(process.env.LAND_PORT, DAEMON_PORT, 'LAND_PORT');
+const officePort = parsePort(process.env.LAND_OFFICE_PORT, DEFAULT_OFFICE_PORT, 'LAND_OFFICE_PORT');
+const ALLOWED_HOSTS = new Set([
+  `127.0.0.1:${port}`,
+  `localhost:${port}`,
+  `[::1]:${port}`,
+]);
+const OWN_ORIGINS = new Set([
+  `http://127.0.0.1:${port}`,
+  `http://localhost:${port}`,
+  `http://[::1]:${port}`,
+]);
+const hasDist = (): boolean => existsSync(DIST_INDEX);
 const store = new Store();
 
 if (args.includes('--demo')) startDemo(store);
@@ -42,20 +95,49 @@ const dns = new DnsService(fake ? { backend: new FakeDnsBackend(), file: null } 
 if (fake) process.env.FAKE_DELAY_MS ??= '6000';
 const settings = new SettingsService(fake ? null : LAND_HOME);
 const getSettings = () => settings.get();
-const executors = fake ? fakeExecutors() : providerExecutors(getSettings);
+let catalogRef: ModelCatalogService | undefined;
+const executors = fake ? fakeExecutors() : providerExecutors(getSettings, {
+  catalogNote: () => catalogRef?.get().notes.antigravity,
+});
+const MCP_RUNTIME_DIR = join(LAND_HOME, 'mcp-runtime');
 const catalog = new ModelCatalogService(fake ? {
-  modelsOverride: [...claudeModels(), ...FAKE_CODEX_MODELS.map((model) => ({ ...model, executor: 'codex' as const, origin: 'builtin' as const }))],
-} : { antigravityCommand: () => executors.find((cli) => cli.id === 'antigravity')?.command() });
+  modelsOverride: FAKE_CATALOG_MODELS,
+} : {
+  antigravityCommand: () => executors.find((cli) => cli.id === 'antigravity')?.command(),
+  ollamaBaseUrl: () => getSettings().providers.ollama?.baseUrl || undefined,
+});
+catalogRef = catalog;
 const agents = new AgentService(catalog, fake ? null : join(LAND_HOME, 'agents.json'));
-const mcp = new McpService(join(LAND_HOME, 'mcp-runtime'), getSettings, () => broadcast({ type: 'mcp', mcp: mcp.status() }));
+const mcp = new McpService(MCP_RUNTIME_DIR, getSettings, () => broadcast({ type: 'mcp', mcp: mcp.status() }));
 const doctor = new DoctorService(LAND_HOME, executors, catalog, mcp);
 doctor.activeProcesses = () => board.activeCount();
 const session = new SessionToken();
 const supervisor = new ProcessSupervisor();
 supervisor.bind();
 const board = new TaskBoard(store, {
-  executors, file: fake ? null : join(LAND_HOME, 'tasks.json'), catalog,
-  settings: getSettings, supervisor, convertAttachment: (path) => mcp.convert(path),
+  executors,
+  file: fake ? null : join(LAND_HOME, 'tasks.json'),
+  catalog,
+  settings: getSettings,
+  supervisor,
+  convertAttachment: (path) => mcp.convert(path),
+  onTaskDone: () => {
+    try {
+      const next = Math.min(MAX_COMPLETED_TASKS, (getSettings().general.completedTasksCount ?? 0) + 1);
+      settings.update({ general: { completedTasksCount: next } });
+      broadcast(settingsMessage(false));
+    } catch (error) {
+      console.warn(`[land] Не удалось обновить счётчик выполненных задач: ${(error as Error).message}`);
+    }
+  },
+  onStreamStatus: (taskId, status) => broadcast({ type: 'task:stream:status', taskId, status }),
+  mcpConfig: (executor, rawCwd, agentMcp) => {
+    const trimmedCwd = typeof rawCwd === 'string' ? rawCwd.trim() : '';
+    if (fake || !trimmedCwd || !isAbsolute(trimmedCwd) || isForbiddenPath(trimmedCwd)) {
+      return undefined;
+    }
+    return buildMcpLaunchConfig(executor, trimmedCwd, MCP_RUNTIME_DIR, getSettings(), agentMcp);
+  },
 });
 const team = createTeamCoordinator(
   board,
@@ -68,6 +150,7 @@ const team = createTeamCoordinator(
 const runner = createTeamRunner(board, {
   file: fake ? null : join(LAND_HOME, 'team-runs.json'),
   agents: () => agents.list(),
+  artifactsDir: () => getSettings().teams.artifactsDir || undefined,
   onRun: (run) => broadcast({ type: 'team:updated', run }),
   presetStore: { list: () => settings.listPresets(), replace: (list) => settings.replacePresets(list) },
   onStage: (run, step, stage) => {
@@ -96,6 +179,10 @@ process.on('message', (message: unknown) => {
   if (m?.type === 'office.update.status' && patch) updates.set(patch as Parameters<UpdatesService['set']>[0]);
 });
 
+function allowedHost(host: string | undefined): boolean {
+  return typeof host === 'string' && ALLOWED_HOSTS.has(host);
+}
+
 /**
  * Transcripts are private. The daemon only listens on loopback, but a web page
  * open in the browser could still reach it, so browser requests must come from
@@ -103,19 +190,147 @@ process.on('message', (message: unknown) => {
  */
 function allowedOrigin(origin: string | undefined): boolean {
   if (!origin) return true;
-  // Vite answers on both names, and the app's browser pane opens localhost.
-  const officePort = process.env.LAND_OFFICE_PORT ?? '5173';
-  const origins = (process.env.LAND_ALLOWED_ORIGINS ?? `http://127.0.0.1:${officePort},http://localhost:${officePort}`).split(',').map((s) => s.trim());
-  return origins.includes(origin);
+  const allowed = new Set<string>([
+    `http://127.0.0.1:${officePort}`,
+    `http://localhost:${officePort}`,
+    `http://[::1]:${officePort}`,
+    ...OWN_ORIGINS,
+  ]);
+  const extra = process.env.LAND_ALLOWED_ORIGINS;
+  if (extra) {
+    for (const entry of extra.split(',')) {
+      const trimmed = entry.trim();
+      if (trimmed) allowed.add(trimmed);
+    }
+  }
+  return allowed.has(origin);
+}
+
+function extractRequestToken(req: IncomingMessage, url: URL): string | null {
+  if (url.searchParams.has('token')) return url.searchParams.get('token');
+  const auth = req.headers.authorization;
+  if (typeof auth === 'string' && /^Bearer\s+/i.test(auth)) {
+    const bearer = auth.replace(/^Bearer\s+/i, '').trim();
+    return bearer || null;
+  }
+  return null;
+}
+
+function extractWsToken(req: IncomingMessage): string | null {
+  const url = requestUrl(req.url);
+  if (url?.searchParams.has('token')) return url.searchParams.get('token');
+  const rawHeader = req.headers['sec-websocket-protocol'];
+  if (typeof rawHeader !== 'string') return null;
+  for (const entry of rawHeader.split(',')) {
+    const protocol = entry.trim();
+    if (protocol.startsWith(WS_TOKEN_PREFIX)) {
+      const token = protocol.slice(WS_TOKEN_PREFIX.length);
+      if (token) return token;
+    }
+  }
+  return null;
+}
+
+function isReservedPath(pathname: string): boolean {
+  return pathname === '/api'
+    || pathname.startsWith('/api/')
+    || pathname === '/token'
+    || pathname === '/health'
+    || pathname === '/hook'
+    || pathname === '/ws'
+    || pathname.startsWith('/ws/');
+}
+
+function isInsideRoot(root: string, candidate: string): boolean {
+  const rel = relative(root, candidate);
+  return rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
+function resolveDistFile(pathname: string): { filePath: string; isAsset: boolean; isIndex: boolean } | 'bad-request' | undefined {
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(pathname);
+  } catch {
+    return 'bad-request';
+  }
+  if (decoded.includes('\0') || decoded.includes('\\')) return 'bad-request';
+  const stripped = decoded.replace(/^\/+/, '');
+  let canonRoot: string;
+  let canonIndex: string;
+  try {
+    canonRoot = realpathSync(DIST_ROOT);
+    canonIndex = realpathSync(DIST_INDEX);
+  } catch {
+    return undefined;
+  }
+  if (!stripped) return { filePath: canonIndex, isAsset: false, isIndex: true };
+
+  const isAsset = stripped.startsWith('assets/');
+  const candidate = resolve(canonRoot, stripped);
+  if (!isInsideRoot(canonRoot, candidate)) return 'bad-request';
+
+  try {
+    const stat = statSync(candidate);
+    if (stat.isFile()) {
+      const realCandidate = realpathSync(candidate);
+      if (!isInsideRoot(canonRoot, realCandidate)) return 'bad-request';
+      return { filePath: realCandidate, isAsset, isIndex: realCandidate === canonIndex };
+    }
+  } catch {
+    // Missing path falls through to SPA fallback decision below.
+  }
+  if (isAsset || extname(stripped) !== '') return undefined;
+  return { filePath: canonIndex, isAsset: false, isIndex: true };
+}
+
+function serveStaticFile(req: IncomingMessage, res: ServerResponse, pathname: string): void {
+  const resolved = resolveDistFile(pathname);
+  if (resolved === 'bad-request') { res.writeHead(400).end(); return; }
+  if (!resolved) { res.writeHead(404).end(); return; }
+  let size: number;
+  try {
+    size = statSync(resolved.filePath).size;
+  } catch {
+    res.writeHead(404).end();
+    return;
+  }
+  const contentType = MIME_TYPES[extname(resolved.filePath).toLowerCase()] ?? 'application/octet-stream';
+  const cacheControl = resolved.isAsset && !resolved.isIndex
+    ? 'public, max-age=31536000, immutable'
+    : 'no-cache';
+  res.setHeader('Content-Security-Policy', APP_CSP);
+  res.writeHead(200, {
+    'content-type': contentType,
+    'content-length': size,
+    'cache-control': cacheControl,
+  });
+  if (req.method === 'HEAD') { res.end(); return; }
+  const stream = createReadStream(resolved.filePath);
+  stream.on('error', () => {
+    if (!res.headersSent) res.writeHead(500).end();
+    else res.destroy();
+  });
+  stream.pipe(res);
 }
 
 const server = createServer((req, res) => {
-  // The daemon serves JSON only: nothing it answers may be framed, sniffed or run as a page.
-  res.setHeader('Content-Security-Policy', "default-src 'none'; frame-ancestors 'none'");
+  // API responses stay locked down; static frontend responses switch to APP_CSP only when serving dist files.
+  res.setHeader('Content-Security-Policy', API_CSP);
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Frame-Options', 'DENY');
-  if (req.headers.host !== `127.0.0.1:${port}` || !allowedOrigin(req.headers.origin)) {
+  if (!allowedHost(req.headers.host) || !allowedOrigin(req.headers.origin)) {
     res.writeHead(403).end();
+    return;
+  }
+  if (req.method === 'OPTIONS') {
+    if (req.headers.origin) {
+      res.setHeader('Access-Control-Allow-Origin', req.headers.origin);
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Land-Client, Authorization');
+      res.setHeader('Access-Control-Allow-Private-Network', 'true');
+      res.setHeader('Vary', 'Origin');
+    }
+    res.writeHead(204).end();
     return;
   }
   const url = requestUrl(req.url);
@@ -123,6 +338,16 @@ const server = createServer((req, res) => {
   if (req.headers.origin) {
     res.setHeader('Access-Control-Allow-Origin', req.headers.origin);
     res.setHeader('Vary', 'Origin');
+  }
+  if (req.method === 'POST' && url.pathname === '/api/token') {
+    const origin = req.headers.origin;
+    const secFetchSite = typeof req.headers['sec-fetch-site'] === 'string' ? req.headers['sec-fetch-site'] : undefined;
+    if (secFetchSite === 'cross-site' || req.headers['x-land-client'] !== '1' || (!origin && secFetchSite !== 'same-origin')) {
+      res.writeHead(403).end();
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' }).end(JSON.stringify({ token: session.current() }));
+    return;
   }
   if (req.method === 'GET' && url.pathname === '/token') {
     if (!req.headers.origin) { res.writeHead(403).end(); return; }
@@ -150,13 +375,44 @@ const server = createServer((req, res) => {
     });
     return;
   }
-  if (req.method === 'GET' && url.pathname === '/health') {
-    res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ version: updates.state.current, pid: process.pid }));
+  if (req.method === 'GET' && (url.pathname === '/health' || url.pathname === '/api/health')) {
+    res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' }).end(JSON.stringify({ version: updates.state.current, pid: process.pid }));
     return;
   }
-  if (!session.matches(url.searchParams.get('token'))) { res.writeHead(401).end(); return; }
+  if (req.method === 'GET' && url.pathname === '/api/diagnostics') {
+    if (!session.matches(extractRequestToken(req, url))) { res.writeHead(401).end(); return; }
+    res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' }).end(JSON.stringify({
+      host: req.headers.host,
+      origin: req.headers.origin ?? null,
+      port,
+      platform: process.platform,
+      node: process.version,
+      sameOrigin: hasDist(),
+      uptimeSec: Math.round(process.uptime()),
+    }));
+    return;
+  }
+  // Requests carrying a token, Authorization header, or foreign dev Origin belong to the authenticated JSON API.
+  if (
+    (req.method === 'GET' || req.method === 'HEAD')
+    && !isReservedPath(url.pathname)
+    && !url.searchParams.has('token')
+    && !req.headers.authorization
+    && (!req.headers.origin || OWN_ORIGINS.has(req.headers.origin))
+    && hasDist()
+  ) {
+    serveStaticFile(req, res, url.pathname);
+    return;
+  }
+  if (!session.matches(extractRequestToken(req, url))) { res.writeHead(401).end(); return; }
+  if (url.pathname !== '/') { res.writeHead(404).end(); return; }
   res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
   res.end(JSON.stringify(store.snapshot()));
+});
+
+const hookSessions = new Set<string>();
+store.on('message', (msg) => {
+  if (msg.type === 'remove') hookSessions.delete(msg.id);
 });
 
 /**
@@ -166,13 +422,15 @@ const server = createServer((req, res) => {
 function onClaudeHook(input: unknown): void {
   const h = record(input);
   const id = h?.session_id;
-  if (!h || typeof id !== 'string' || !/^[a-z\d:-]{1,128}$/i.test(id)) return;
+  if (!h || typeof id !== 'string' || !/^[a-z\d:_-]{1,128}$/i.test(id)) return;
   const now = Date.now();
   // Only notifications that ask the user for something change the office; ignoring the
   // rest before creating the agent keeps informational hooks from spawning anyone.
   const event = typeof h.hook_event_name === 'string' ? h.hook_event_name : '';
   if (event === 'Notification' && !needsUser(h)) return;
   if (!store.has(id)) {
+    if (hookSessions.size >= MAX_HOOK_SESSIONS) return;
+    hookSessions.add(id);
     const cwd = typeof h.cwd === 'string' ? h.cwd : '';
     store.update(id, { source: 'claude', cwd, project: cwd ? basename(cwd) : '' }, now);
   }
@@ -201,26 +459,116 @@ function onClaudeHook(input: unknown): void {
   }
 }
 
+function handleServerError(error: NodeJS.ErrnoException): void {
+  if (error.code === 'EADDRINUSE') {
+    console.error(`[land] Порт ${port} уже занят. Закройте другой экземпляр land-daemon или задайте LAND_PORT.`);
+  } else {
+    console.error(`[land] Ошибка HTTP-сервера: ${error.message}`);
+  }
+  process.exit(1);
+}
+
+server.on('error', handleServerError);
+
 const wss = new WebSocketServer({
-  server, maxPayload: 8 * 1024 * 1024,
+  server,
+  maxPayload: 8 * 1024 * 1024,
+  handleProtocols: (protocols) => (protocols.has(WS_SUBPROTOCOL) ? WS_SUBPROTOCOL : false),
   verifyClient: ({ origin, req }, done) => {
-    if (req.headers.host !== `127.0.0.1:${port}` || !origin || !allowedOrigin(origin)) return done(false, 403);
-    if (!session.matches(requestUrl(req.url)?.searchParams.get('token'))) return done(false, 401);
+    if (!allowedHost(req.headers.host) || !origin || !allowedOrigin(origin)) return done(false, 403);
+    const url = requestUrl(req.url);
+    if (!url) return done(false, 400);
+    if (url.pathname !== '/' && url.pathname !== '/ws') return done(false, 404);
+    if (!session.matches(extractWsToken(req))) return done(false, 401);
     done(true);
   },
 });
 const clients = new Set<WebSocket>();
+const aliveSockets = new WeakMap<WebSocket, boolean>();
+const heartbeatTimer = setInterval(() => {
+  for (const ws of clients) {
+    if (!aliveSockets.get(ws)) {
+      clients.delete(ws);
+      ws.terminate();
+      continue;
+    }
+    aliveSockets.set(ws, false);
+    if (ws.readyState === ws.OPEN) ws.ping();
+  }
+}, HEARTBEAT_INTERVAL_MS).unref();
+wss.on('close', () => clearInterval(heartbeatTimer));
+wss.on('error', (error: NodeJS.ErrnoException) => {
+  console.error(`[land] Ошибка WebSocket-сервера: ${error.message}`);
+});
+
 const send = (ws: WebSocket, msg: ServerMessage) => ws.readyState === ws.OPEN && ws.send(JSON.stringify(msg));
 const broadcast = (msg: ServerMessage) => {
   if (!clients.size) return;
   const data = JSON.stringify(msg);
   for (const ws of clients) if (ws.readyState === ws.OPEN) ws.send(data);
 };
+const reportCreatedTask = (ws: WebSocket, task: ReturnType<TaskBoard['create']>, requestId?: string): void => {
+  if (task.status === 'failed') {
+    if (requestId) send(ws, { type: 'task.rejected', requestId, message: task.result ?? 'Не удалось запустить задачу' });
+  } else {
+    broadcast({ type: 'task', task: { ...task } });
+    if (requestId) send(ws, { type: 'task.accepted', requestId });
+  }
+  broadcast({ type: 'board', config: board.config(), tasks: board.list() });
+};
 
 let scanning: Promise<ScanCandidate[]> | undefined;
 
+type DoctorWithAsyncProviders = DoctorService & {
+  providersAsync?: (refresh?: boolean) => Promise<ProviderInfo[]>;
+};
+
+async function loadProviders(refresh = false): Promise<ProviderInfo[]> {
+  const asyncDoctor = doctor as DoctorWithAsyncProviders;
+  try {
+    if (typeof asyncDoctor.providersAsync === 'function') {
+      return await asyncDoctor.providersAsync(refresh);
+    }
+    return doctor.providers(refresh);
+  } catch (error) {
+    console.warn(`[land] Не удалось обновить список провайдеров: ${(error as Error).message}`);
+    return doctor.providers(false);
+  }
+}
+
+async function preconvertTaskAttachments(rawTask: unknown): Promise<Map<string, string>> {
+  const preconverted = new Map<string, string>();
+  const task = record(rawTask);
+  if (!task || fake || !getSettings().mcp.enabled.markitdown) return preconverted;
+  const rawAttachments = task.attachments;
+  if (!Array.isArray(rawAttachments) || rawAttachments.length === 0 || rawAttachments.length > MAX_PRECONVERT_ATTACHMENTS) {
+    return preconverted;
+  }
+  const cwd = typeof task.cwd === 'string' ? task.cwd.trim() : '';
+  if (!cwd || !isAbsolute(cwd) || isForbiddenPath(cwd)) return preconverted;
+  const seen = new Set<string>();
+  for (const item of rawAttachments) {
+    if (typeof item !== 'string' || !BINARY_DOC_EXT_RE.test(item)) continue;
+    let resolvedPath: string;
+    try {
+      resolvedPath = attachmentPath(cwd, item);
+    } catch {
+      continue;
+    }
+    if (seen.has(resolvedPath)) continue;
+    seen.add(resolvedPath);
+    if (!BINARY_DOC_EXT_RE.test(resolvedPath)) continue;
+    preconverted.set(resolvedPath, await mcp.convertAsync(resolvedPath));
+  }
+  return preconverted;
+}
+
 const settingsMessage = (refresh = false): ServerMessage => ({
   type: 'settings', settings: getSettings(), providers: doctor.providers(refresh), mcp: mcp.status(),
+});
+
+const settingsMessageAsync = async (refresh = false): Promise<ServerMessage> => ({
+  type: 'settings', settings: getSettings(), providers: await loadProviders(refresh), mcp: mcp.status(),
 });
 
 function publishModels(): void {
@@ -237,6 +585,8 @@ async function refreshModels(refresh = false): Promise<void> {
 
 wss.on('connection', (ws) => {
   clients.add(ws);
+  aliveSockets.set(ws, true);
+  ws.on('pong', () => { aliveSockets.set(ws, true); });
   send(ws, store.snapshot());
   send(ws, { type: 'board', config: board.config(), tasks: board.list() });
   send(ws, { type: 'collabs', collabs: team.list() });
@@ -244,7 +594,8 @@ wss.on('connection', (ws) => {
   send(ws, { type: 'updates', state: updates.state });
   send(ws, { type: 'models:updated', catalog: catalog.get() });
   send(ws, { type: 'agents', agents: agents.list() });
-  send(ws, settingsMessage());
+  send(ws, settingsMessage(false));
+  void settingsMessageAsync(false).then((m) => { if (ws.readyState === ws.OPEN) send(ws, m); }).catch(() => {});
   send(ws, { type: 'conversations.meta', meta: settings.meta() });
   ws.on('message', async (raw) => {
     if (ws.readyState !== ws.OPEN) return;
@@ -259,24 +610,43 @@ wss.on('connection', (ws) => {
     const reqId = 'requestId' in msg && typeof msg.requestId === 'string' ? msg.requestId : undefined;
     const ack = (message?: string) => { if (reqId) send(ws, { type: 'ack', requestId: reqId, ok: true, message }); };
     try {
+      if (msg.type === 'ping') {
+        send(ws, { type: 'pong', ts: typeof msg.ts === 'number' && Number.isFinite(msg.ts) ? msg.ts : Date.now() });
+        return;
+      }
       if (updates.busy && ['task.create', 'task.reply', 'team.create', 'team.start', 'team.resume'].includes(msg.type)) throw new Error('Офис обновляется. Дождитесь завершения');
       if (msg.type === 'models.rescan') await refreshModels();
-      else if (msg.type === 'agents.save' || msg.type === 'agents.duplicate' || msg.type === 'agents.delete') {
+      else if (msg.type === 'agents.save' || msg.type === 'agents.import' || msg.type === 'agents.duplicate' || msg.type === 'agents.delete') {
         if (msg.type === 'agents.save') agents.save(msg.agent);
+        else if (msg.type === 'agents.import') agents.importProfile(msg.agent);
         else if (msg.type === 'agents.duplicate') agents.duplicate(msg.id);
         else agents.delete(msg.id);
         broadcast({ type: 'agents', agents: agents.list() });
         ack();
+      } else if (msg.type === 'onboarding.complete') {
+        settings.update({ general: { onboardingDone: true } });
+        broadcast(await settingsMessageAsync(false));
+        ack();
+      } else if (msg.type === 'task.result.get') {
+        if (!reqId) throw new Error('Не указан идентификатор запроса');
+        if (typeof msg.taskId !== 'string' || !msg.taskId.trim()) {
+          send(ws, { type: 'task:result', requestId: reqId, taskId: String(msg.taskId ?? ''), error: 'Не указан идентификатор задачи' });
+        } else {
+          const task = board.get(msg.taskId);
+          if (!task) send(ws, { type: 'task:result', requestId: reqId, taskId: msg.taskId, error: 'Задача не найдена' });
+          else send(ws, { type: 'task:result', requestId: reqId, taskId: msg.taskId, text: board.fullResult(msg.taskId) ?? task.result ?? '' });
+        }
       } else if (msg.type === 'settings.update') {
         const before = getSettings().providers;
         settings.update(msg.patch);
         const changed = JSON.stringify(before) !== JSON.stringify(getSettings().providers);
         if (changed) await refreshModels(true);
-        broadcast(settingsMessage(changed));
+        broadcast(await settingsMessageAsync(changed));
         ack();
       } else if (msg.type === 'mcp.install') {
         await mcp.install(msg.id);
-        broadcast(settingsMessage());
+        broadcast(await settingsMessageAsync(false));
+        ack();
       } else if (msg.type === 'conversation.meta') {
         settings.setMeta(msg.meta);
         broadcast({ type: 'conversations.meta', meta: settings.meta() });
@@ -284,22 +654,24 @@ wss.on('connection', (ws) => {
         if (msg.type === 'doctor.fix') {
           await doctor.fix(msg.id);
           if (msg.id === 'models') publishModels();
-          broadcast(settingsMessage(true));
+          broadcast(await settingsMessageAsync(true));
         }
         send(ws, { type: 'doctor', checks: await doctor.run(), at: Date.now() });
       } else if (msg.type === 'providers.scan') {
         // Clicks during a scan share it instead of starting more probes.
         const candidates = await (scanning ??= scanAgents().finally(() => { scanning = undefined; }));
-        // The cached state, refreshed on every path change: no synchronous probes in the handler.
-        const broken = doctor.providers().filter((p) => !p.available).map((p) => p.executor);
+        const providers = await loadProviders(true);
+        const broken = providers.filter((p) => !p.available).map((p) => p.executor);
         const picked = msg.apply ? pickOverrides(candidates, broken) : {};
         const applied = Object.keys(picked) as Executor[];
         if (applied.length) {
           settings.update({ providers: Object.fromEntries(applied.map((id) => [id, { pathOverride: picked[id] }])) });
           await refreshModels(true);
-          broadcast(settingsMessage(true));
+          broadcast(await settingsMessageAsync(true));
+        } else {
+          broadcast({ type: 'settings', settings: getSettings(), providers, mcp: mcp.status() });
         }
-        send(ws, { type: 'providers.scan', candidates, applied, at: Date.now() });
+        broadcast({ type: 'providers.scan', candidates, applied, at: Date.now() });
       } else if (msg.type === 'backup.export') {
         if (!reqId) throw new Error('Не указан идентификатор запроса');
         const teams = teamsMessage();
@@ -307,7 +679,7 @@ wss.on('connection', (ws) => {
       } else if (msg.type === 'backup.import') {
         if (!reqId) throw new Error('Не указан идентификатор запроса');
         const ignoredOverrides = settings.importBackup(msg.backup, agents);
-        broadcast(settingsMessage());
+        broadcast(await settingsMessageAsync(false));
         broadcast(teamsMessage());
         broadcast({ type: 'agents', agents: agents.list() });
         broadcast({ type: 'conversations.meta', meta: settings.meta() });
@@ -318,7 +690,7 @@ wss.on('connection', (ws) => {
         for (const client of clients) client.close(4001, 'Session token rotated');
       } else if (msg.type === 'cache.clear') {
         await refreshModels(true);
-        broadcast(settingsMessage(true));
+        broadcast(await settingsMessageAsync(true));
         ack('Кеш CLI и моделей обновлён');
       } else if (msg.type === 'updates.check') await updates.check();
       else if (msg.type === 'updates.install') await updates.install(msg.version, msg.sha);
@@ -340,9 +712,10 @@ wss.on('connection', (ws) => {
           if (msg.path !== undefined && (typeof msg.path !== 'string' || !isAbsolute(msg.path))) throw new Error('Укажите полный путь');
           const path = resolve(msg.path ?? homedir());
           const folders = readdirSync(path, { withFileTypes: true }).filter((entry) => {
-            if (entry.isDirectory()) return true;
+            const fullPath = join(path, entry.name);
+            if (entry.isDirectory()) return !isForbiddenPath(fullPath);
             if (!entry.isSymbolicLink()) return false;
-            try { return statSync(join(path, entry.name)).isDirectory(); } catch { return false; }
+            try { return statSync(fullPath).isDirectory() && !isForbiddenPath(fullPath); } catch { return false; }
           }).map((entry) => join(path, entry.name)).sort((a, b) => a.localeCompare(b));
           const parent = dirname(path);
           send(ws, { type: 'folders', requestId: msg.requestId, path, parent: parent === path ? undefined : parent, folders });
@@ -350,25 +723,27 @@ wss.on('connection', (ws) => {
           send(ws, { type: 'folders', requestId: msg.requestId, error: 'Не удалось открыть папку. Проверьте путь и права доступа.' });
         }
       } else if (msg.type === 'task.create') {
-        broadcast({ type: 'task', task: { ...board.create(msg.task) } });
-        if (msg.requestId) send(ws, { type: 'task.accepted', requestId: msg.requestId });
-        broadcast({ type: 'board', config: board.config(), tasks: board.list() });
+        if (!record(msg.task)) throw new Error('Некорректная задача');
+        const preconverted = await preconvertTaskAttachments(msg.task);
+        reportCreatedTask(
+          ws,
+          board.create(msg.task, undefined, preconverted.size ? { preconvertedAttachments: preconverted } : undefined),
+          msg.requestId,
+        );
       } else if (msg.type === 'team.create') {
         team.startTeam(msg.task, msg.colleague, msg.planner);
         if (msg.requestId) send(ws, { type: 'task.accepted', requestId: msg.requestId });
         broadcast({ type: 'board', config: board.config(), tasks: board.list() });
       } else if (msg.type === 'task.reply') {
-        broadcast({ type: 'task', task: { ...board.reply(msg.taskId, { prompt: msg.prompt, access: msg.access, model: msg.model, effort: msg.effort }) } });
-        if (msg.requestId) send(ws, { type: 'task.accepted', requestId: msg.requestId });
-        broadcast({ type: 'board', config: board.config(), tasks: board.list() });
+        reportCreatedTask(ws, board.reply(msg.taskId, { prompt: msg.prompt, access: msg.access, model: msg.model, effort: msg.effort }), msg.requestId);
       } else if (msg.type === 'artifact.save') {
         if (!reqId || typeof msg.path !== 'string' || !msg.path.trim() || msg.path.length > 400) throw new Error('Некорректный путь артефакта');
         const task = board.get(msg.taskId);
         if (!task) throw new Error('Задача не найдена');
         const path = sanitizeWorkspacePath(resolve(task.cwd, msg.path), task.cwd);
         const text = board.fullResult(task.id) ?? task.result ?? '';
-        mkdirSync(dirname(path), { recursive: true });
-        writeFileSync(path, msg.format === 'txt' ? text.replace(/```[a-z]*\n?/gi, '') : text, 'utf8');
+        await mkdir(dirname(path), { recursive: true });
+        await writeFile(path, msg.format === 'txt' ? text.replace(/```[a-z]*\n?/gi, '') : text, 'utf8');
         send(ws, { type: 'artifact:saved', requestId: reqId, path });
         ack(`Сохранено: ${path}`);
       } else if (msg.type === 'team.start') {
@@ -389,7 +764,8 @@ wss.on('connection', (ws) => {
       else if (msg.type === 'team.cancel') team.cancelTeam(msg.id);
     } catch (e) {
       if (msg.type === 'backup.export' && reqId) send(ws, { type: 'backup', requestId: reqId, error: (e as Error).message });
-      else if (reqId && ['agents.save', 'settings.update', 'backup.import', 'token.rotate', 'cache.clear', 'team.resume', 'preset.save', 'artifact.save'].includes(msg.type))
+      else if (msg.type === 'task.result.get' && reqId) send(ws, { type: 'task:result', requestId: reqId, taskId: String(msg.taskId ?? ''), error: (e as Error).message });
+      else if (reqId && ['agents.save', 'agents.import', 'agents.duplicate', 'agents.delete', 'onboarding.complete', 'settings.update', 'mcp.install', 'backup.import', 'token.rotate', 'cache.clear', 'team.resume', 'preset.save', 'preset.delete', 'artifact.save'].includes(msg.type))
         send(ws, { type: 'ack', requestId: reqId, ok: false, message: (e as Error).message });
       else if (msg.type === 'updates.install') updates.set({ phase: 'failed', message: (e as Error).message });
       else if ((msg.type === 'task.create' || msg.type === 'team.create' || msg.type === 'task.reply' || msg.type === 'team.start') && msg.requestId)
@@ -421,6 +797,11 @@ if (fake)
 server.listen(port, '127.0.0.1', () => {
   console.log(`[land] демон запущен: ws://127.0.0.1:${port}`);
   void refreshModels();
+  void cleanupLegacyMcpArtifacts().then((removed) => {
+    if (removed.length > 0) console.log(`[land] Удалено устаревших артефактов MCP: ${removed.length}`);
+  }).catch((error: unknown) => {
+    console.warn(`[land] Не удалось очистить устаревшие артефакты MCP: ${(error as Error).message}`);
+  });
   void mcp.detect().then(() => { if (!fake) return mcp.installBundled(); });
 });
 setTimeout(() => void updates.check(), 10_000).unref();

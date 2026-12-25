@@ -1,67 +1,204 @@
 name: Release office
+
 on:
   push:
     tags: ['v*.*']
   workflow_dispatch:
     inputs:
       version:
-        description: 'Версия x.y (например 1.1)'
+        description: 'Версия x.y, x.y.z или x.y.z-prerelease (например 1.5, 2.0.0 или 2.0.0-rc.1)'
         required: true
         type: string
+
 permissions:
-  contents: write
+  contents: read
+
 concurrency:
   group: office-release
   cancel-in-progress: false
+
 jobs:
-  release:
+  verify:
+    name: Verify release
     runs-on: windows-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      is_prerelease: ${{ steps.version.outputs.is_prerelease }}
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
         with:
-          fetch-depth: 0
-      - uses: actions/setup-node@v4
+          persist-credentials: false
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
         with:
           node-version: '24'
-          cache: npm
-      - name: Set version
+          cache: 'npm'
+
+      - name: Validate and prepare version
+        id: version
         shell: pwsh
         env:
           INPUT_VERSION: ${{ inputs.version }}
         run: |
-          $releaseVersion = if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') { $env:INPUT_VERSION } else { $env:GITHUB_REF_NAME -replace '^v', '' }
-          if ($releaseVersion -notmatch '^(0|[1-9]\d{0,3})\.(0|[1-9]\d{0,3})$') { throw 'Version must be x.y' }
-          if ($env:GITHUB_EVENT_NAME -eq 'push' -and (Get-Content VERSION -Raw).Trim() -ne $releaseVersion) { throw 'Tag and VERSION differ' }
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+
+          if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') {
+            $releaseVersion = if ($null -ne $env:INPUT_VERSION) { $env:INPUT_VERSION.Trim() } else { '' }
+          } else {
+            if ($env:GITHUB_REF_NAME -cnotmatch '^v(.+)$') {
+              throw 'Release tag must start with v'
+            }
+            $releaseVersion = $Matches[1]
+          }
+
+          $versionPattern = '^(0|[1-9]\d{0,3})\.(0|[1-9]\d{0,3})(?:\.(0|[1-9]\d{0,3}))?(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$'
+          if ($releaseVersion.Length -eq 0 -or $releaseVersion.Length -gt 64 -or $releaseVersion -cnotmatch $versionPattern) {
+            throw 'Version must match x.y, x.y.z, or x.y.z-prerelease (for example 1.5, 2.0.0, or 2.0.0-rc.1)'
+          }
+
+          $prerelease = if ($Matches.ContainsKey(4)) { $Matches[4] } else { '' }
+          $isPrerelease = if ($prerelease) { 'true' } else { 'false' }
+          if ($prerelease) {
+            foreach ($part in ($prerelease -split '\.')) {
+              if ($part -match '^\d+$' -and $part -notmatch '^(0|[1-9]\d*)$') {
+                throw 'Numeric prerelease identifiers must not contain leading zeros'
+              }
+            }
+          }
+
+          if ($env:GITHUB_EVENT_NAME -eq 'push') {
+            $fileVersion = (Get-Content -Path 'VERSION' -Raw).Trim()
+            if ($fileVersion -cne $releaseVersion) {
+              throw "Tag ($releaseVersion) and VERSION ($fileVersion) differ"
+            }
+          }
+
           $env:RELEASE_VERSION = $releaseVersion
           node scripts/release-version.mjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          "RELEASE_VERSION=$releaseVersion" >> $env:GITHUB_ENV
-      - run: npm ci
-      - run: npm run typecheck
-      - run: npm test
-      - run: npm run build
+
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "version=$releaseVersion" -Encoding utf8
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "is_prerelease=$isPrerelease" -Encoding utf8
+
+      - name: Install dependencies
+        shell: pwsh
+        run: |
+          npm ci --ignore-scripts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Typecheck
+        shell: pwsh
+        run: |
+          npm run typecheck
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Test
+        shell: pwsh
+        run: |
+          npm test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build
+        shell: pwsh
+        run: |
+          npm run build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  release:
+    name: Publish release
+    needs: verify
+    runs-on: windows-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: ${{ github.event_name == 'workflow_dispatch' }}
+
+      - name: Setup Node.js 24
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
       - name: Commit and tag manual release
         if: github.event_name == 'workflow_dispatch'
         shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ needs.verify.outputs.version }}
         run: |
-          git rev-parse --verify "refs/tags/v$env:RELEASE_VERSION" 2>$null
-          if ($LASTEXITCODE -eq 0) { throw 'Tag already exists' }
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+
+          $versionPattern = '^(0|[1-9]\d{0,3})\.(0|[1-9]\d{0,3})(?:\.(0|[1-9]\d{0,3}))?(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$'
+          if (-not $env:RELEASE_VERSION -or $env:RELEASE_VERSION -cnotmatch $versionPattern) {
+            throw 'Invalid release version'
+          }
+
+          node scripts/release-version.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $existingTag = git tag --list "v$env:RELEASE_VERSION"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($existingTag) {
+            throw "Tag v$env:RELEASE_VERSION already exists"
+          }
+
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git add VERSION package.json package-lock.json
           git diff --cached --quiet
-          if ($LASTEXITCODE -eq 1) { git commit -m "release: $env:RELEASE_VERSION"; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } }
+          if ($LASTEXITCODE -eq 1) {
+            git commit -m "release: $env:RELEASE_VERSION"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } elseif ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
+
           git tag -a "v$env:RELEASE_VERSION" -m "land.inc $env:RELEASE_VERSION"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
           git push --atomic origin HEAD:main "refs/tags/v$env:RELEASE_VERSION"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Publish GitHub Release
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ needs.verify.outputs.version }}
+          IS_PRERELEASE: ${{ needs.verify.outputs.is_prerelease }}
         run: |
-          gh release view "v$env:RELEASE_VERSION" --repo $env:GITHUB_REPOSITORY 2>$null
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+
+          $versionPattern = '^(0|[1-9]\d{0,3})\.(0|[1-9]\d{0,3})(?:\.(0|[1-9]\d{0,3}))?(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$'
+          if (-not $env:RELEASE_VERSION -or $env:RELEASE_VERSION -cnotmatch $versionPattern) {
+            throw 'Invalid release version'
+          }
+
+          $tag = "v$env:RELEASE_VERSION"
+          gh release view $tag --repo $env:GITHUB_REPOSITORY 2>$null
           if ($LASTEXITCODE -ne 0) {
-            gh release create "v$env:RELEASE_VERSION" --verify-tag --repo $env:GITHUB_REPOSITORY --title "land.inc $env:RELEASE_VERSION" --generate-notes
+            $releaseArgs = @(
+              'release', 'create', $tag,
+              '--verify-tag',
+              '--repo', $env:GITHUB_REPOSITORY,
+              '--title', "land.inc $env:RELEASE_VERSION",
+              '--notes', 'Поддержать разработку: https://app.lava.top/pharosteam',
+              '--generate-notes'
+            )
+            if ($env:IS_PRERELEASE -eq 'true') {
+              $releaseArgs += '--prerelease'
+            }
+            gh @releaseArgs
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }

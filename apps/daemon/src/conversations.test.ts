@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Task } from '@land/protocol';
@@ -16,20 +16,36 @@ test('conversations preserve chronological replies and separate unrelated sessio
   assert.deepEqual(conversations([task('a', 1, 'expired'), task('b', 2, 'expired')]).map((c) => c.turns.length), [2]);
 });
 
-test('long answers survive board persistence and observed messages keep their tail', () => {
+test('long answers survive board persistence and observed messages keep their tail', (t) => {
   const answer = 'Полный ответ\n'.repeat(1000) + 'КОНЕЦ';
   const store = new Store();
   store.update('a', { source: 'codex' }, Date.now());
   store.log('a', { kind: 'assistant', text: answer, at: Date.now() });
   const snapshot = store.snapshot();
   assert.equal(snapshot.type === 'snapshot' && snapshot.logs.a[0].text, answer);
-  const file = join(mkdtempSync(join(tmpdir(), 'land-answer-')), 'tasks.json');
+  const dir = mkdtempSync(join(tmpdir(), 'land-answer-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 'tasks.json');
   const board = new TaskBoard(store, { file }) as any;
-  const t = task('long', 1);
-  board.tasks.push(t);
-  board.finish(t, 'done', answer);
+  const item = task('long', 1);
+  board.tasks.push(item);
+  board.finish(item, 'done', answer);
+  const expectedPreview = answer.slice(0, 8_000);
+  const resultFile = join(dir, 'results', 'long.txt');
+  assert.equal(item.result, expectedPreview);
+  assert.equal(item.resultPreview, expectedPreview);
+  assert.equal(item.resultTruncated, true);
+  assert.equal(item.resultSize, answer.length);
+  assert.equal(board.fullResult('long'), answer);
+  assert.equal(existsSync(resultFile), true);
+  assert.equal(readFileSync(resultFile, 'utf8'), answer);
   const loaded = new TaskBoard(new Store(), { file });
-  assert.equal(loaded.list()[0].result, answer);
+  const persisted = loaded.list()[0];
+  assert.equal(persisted.result, expectedPreview);
+  assert.equal(persisted.resultPreview, expectedPreview);
+  assert.equal(persisted.resultTruncated, true);
+  assert.equal(persisted.resultSize, answer.length);
+  assert.equal(loaded.fullResult('long'), answer);
 });
 
 test('message formatting preserves long code and escapes agent HTML', () => {
