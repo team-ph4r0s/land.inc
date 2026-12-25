@@ -87,6 +87,7 @@ function safeDestroy(node: Container | undefined): void {
  */
 export class Office {
   readonly agents = new Map<string, AgentSprite>();
+  private agentTapHandlers = new Map<AgentSprite, () => void>();
   private deskOwner = new Map<Desk, string>();
   private spotOwner = new Map<string, string>();
   private links = new Graphics();
@@ -95,6 +96,7 @@ export class Office {
   private teamRuns = new Map<string, TeamRun>();
   private fires = new Map<Desk, Graphics>();
   private fireHandlers = new Map<Desk, () => void>();
+  private fireKeys = new Map<Desk, string>();
   private litFires = new Set<Desk>();
   private extinguished = new Map<string, number>();
   private screenCache = new Map<Desk, ScreenState>();
@@ -108,6 +110,7 @@ export class Office {
   private linksDirty = true;
   private hasLinksContent = false;
   private hasHandoffsContent = false;
+  private handoffsKey = '';
   private platesDirty = true;
   private lastReduced = false;
   onSelect?: (id: string) => void;
@@ -117,6 +120,10 @@ export class Office {
   private parcelY = 0;
   private reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
   private onReducedChange = () => {
+    const calm = this.reducedMotion.matches;
+    this.lastReduced = calm;
+    for (const a of this.agents.values()) a.setCalm?.(calm);
+    this.handoffsKey = '';
     this.linksDirty = true;
     this.paint(false);
   };
@@ -216,8 +223,11 @@ export class Office {
       const spawn = parent ? { ...parent.pos } : { x: DOOR.x + 0.5, y: DOOR.y + 0.5 };
       a = new AgentSprite(state, spawn);
       a.setDetail(this.detail);
+      a.setCalm?.(this.reducedMotion.matches);
       (a as Themeable).setTheme?.(this.dark);
-      a.view.on('pointertap', () => this.onSelect?.(state.id));
+      const onTap = () => this.onSelect?.(state.id);
+      a.view.on('pointertap', onTap);
+      this.agentTapHandlers.set(a, onTap);
       this.agents.set(state.id, a);
       this.world.addChild(a.view);
       this.assignDesk(a);
@@ -419,6 +429,8 @@ export class Office {
     const calm = this.reducedMotion.matches;
     if (calm !== this.lastReduced) {
       this.lastReduced = calm;
+      for (const a of this.agents.values()) a.setCalm?.(calm);
+      this.handoffsKey = '';
       this.linksDirty = true;
     }
 
@@ -471,20 +483,40 @@ export class Office {
       if (this.hasHandoffsContent) {
         this.handoffsGfx.clear();
         this.hasHandoffsContent = false;
+        this.handoffsKey = '';
       }
       return;
     }
-    this.hasHandoffsContent = true;
-    const color = this.dark ? HANDOFF_COLOR.dark : HANDOFF_COLOR.light;
-    const g = this.handoffsGfx;
-    g.clear();
+    let expired = false;
     for (let i = this.handoffs.length - 1; i >= 0; i--) {
       const h = this.handoffs[i];
       h.t += dt / h.duration;
       if (h.t >= 1) {
         this.handoffs.splice(i, 1);
-        continue;
+        expired = true;
       }
+    }
+    if (!this.handoffs.length) {
+      if (this.hasHandoffsContent) {
+        this.handoffsGfx.clear();
+        this.hasHandoffsContent = false;
+        this.handoffsKey = '';
+      }
+      return;
+    }
+    const color = this.dark ? HANDOFF_COLOR.dark : HANDOFF_COLOR.light;
+    if (calm) {
+      // Under calm mode, render static endpoint arcs once until the active set or theme changes.
+      const key = `calm|${color}|${this.handoffs.map((h) => `${h.from.x},${h.from.y}->${h.to.x},${h.to.y}`).join(';')}`;
+      if (!expired && key === this.handoffsKey && this.hasHandoffsContent) return;
+      this.handoffsKey = key;
+    } else {
+      this.handoffsKey = '';
+    }
+    this.hasHandoffsContent = true;
+    const g = this.handoffsGfx;
+    g.clear();
+    for (const h of this.handoffs) {
       const s = iso(h.from.x, h.from.y);
       const e = iso(h.to.x, h.to.y);
       drawCurvedArc(
@@ -492,16 +524,29 @@ export class Office {
         { x: s.x, y: s.y - 22 },
         { x: e.x, y: e.y - 22 },
         color,
-        h.t,
-        h.t,
+        calm ? 1 : h.t,
+        calm ? 1 : h.t,
         !calm,
       );
     }
   }
 
+  private disposeAgent(a: AgentSprite): void {
+    const handler = this.agentTapHandlers.get(a);
+    if (handler) {
+      this.agentTapHandlers.delete(a);
+      try {
+        a.view.off('pointertap', handler);
+      } catch {
+        // Ignore listener teardown errors on already-destroyed nodes.
+      }
+    }
+    a.destroy();
+  }
+
   private drop(a: AgentSprite): void {
     this.release(a);
-    safeDestroy(a.view);
+    this.disposeAgent(a);
     if (this.agents.get(a.state.id) === a) this.agents.delete(a.state.id);
   }
 
@@ -614,15 +659,21 @@ export class Office {
       const onFire = !!(a && at && nowMs - at < 45_000 && this.extinguished.get(a.state.id) !== at);
       if (onFire) {
         this.litFires.add(desk);
-        fire.clear();
-        const p = iso(desk.x + 0.5, desk.y + 0.5);
-        const flicker = calm ? 0 : Math.sin(this.t * 12) * 3;
-        fire.ellipse(p.x, p.y - 30, 19, 9).fill({ color: 0xdb702f, alpha: 0.18 });
-        fire.poly([p.x - 12, p.y - 30, p.x - 8, p.y - 48, p.x - 2, p.y - 40, p.x + 3, p.y - 60 - flicker, p.x + 12, p.y - 37, p.x + 9, p.y - 28]).fill(0xd95532);
-        fire.poly([p.x - 7, p.y - 30, p.x - 3, p.y - 43 - flicker, p.x + 2, p.y - 36, p.x + 6, p.y - 47, p.x + 8, p.y - 30]).fill(0xf7b45a);
+        const flickerBucket = calm ? 0 : Math.floor(this.t * 20);
+        const fireKey = `${desk.x},${desk.y}|${calm ? 1 : 0}|${flickerBucket}`;
+        if (this.fireKeys.get(desk) !== fireKey) {
+          this.fireKeys.set(desk, fireKey);
+          fire.clear();
+          const p = iso(desk.x + 0.5, desk.y + 0.5);
+          const flicker = calm ? 0 : Math.sin(this.t * 12) * 3;
+          fire.ellipse(p.x, p.y - 30, 19, 9).fill({ color: 0xdb702f, alpha: 0.18 });
+          fire.poly([p.x - 12, p.y - 30, p.x - 8, p.y - 48, p.x - 2, p.y - 40, p.x + 3, p.y - 60 - flicker, p.x + 12, p.y - 37, p.x + 9, p.y - 28]).fill(0xd95532);
+          fire.poly([p.x - 7, p.y - 30, p.x - 3, p.y - 43 - flicker, p.x + 2, p.y - 36, p.x + 6, p.y - 47, p.x + 8, p.y - 30]).fill(0xf7b45a);
+        }
       } else if (this.litFires.has(desk)) {
         fire.clear();
         this.litFires.delete(desk);
+        this.fireKeys.delete(desk);
       }
 
       let color = SCREEN.off;
@@ -750,12 +801,14 @@ export class Office {
       }
     }
     this.residents.destroy();
-    for (const a of this.agents.values()) safeDestroy(a.view);
+    for (const a of this.agents.values()) this.disposeAgent(a);
     this.agents.clear();
+    this.agentTapHandlers.clear();
     this.deskOwner.clear();
     this.spotOwner.clear();
     this.fires.clear();
     this.fireHandlers.clear();
+    this.fireKeys.clear();
     this.litFires.clear();
     this.extinguished.clear();
     this.screenCache.clear();
@@ -764,6 +817,7 @@ export class Office {
     this.teamRuns.clear();
     this.meetings.clear();
     this.handoffs.length = 0;
+    this.handoffsKey = '';
     this.onSelect = undefined;
     this.onBoard = undefined;
     this.onUpdate = undefined;

@@ -204,7 +204,9 @@ export class TaskBoardPanel {
 
   private fullLoading = new Set<string>();
   private fullErrors = new Map<string, string>();
-  private copyTimers = new WeakMap<HTMLButtonElement, number>();
+  private copyTimers = new Map<HTMLButtonElement, number>();
+  private unsubscribers: Array<() => void> = [];
+  private destroyed = false;
   private lastScanRequestId?: string;
   private os: ClientOs = detectOs();
 
@@ -214,11 +216,33 @@ export class TaskBoardPanel {
     this.onShowAgent = onShowAgent;
     this.build();
 
-    store.on('conversations', () => this.renderList());
-    store.on('settings', () => this.renderSupportNotice());
-    store.on('providers.scan', () => {
-      this.handleProviderScanUpdate();
-    });
+    this.unsubscribers.push(
+      store.on('conversations', () => this.renderList()),
+      store.on('settings', () => this.renderSupportNotice()),
+      store.on('providers.scan', () => {
+        this.handleProviderScanUpdate();
+      }),
+    );
+  }
+
+  /** Idempotently release store subscriptions, model selector, pending rAF, and feedback timers. */
+  destroy(): void {
+    if (this.destroyed) return;
+    this.destroyed = true;
+
+    for (const unsubscribe of this.unsubscribers) {
+      unsubscribe();
+    }
+    this.unsubscribers = [];
+
+    this.cancelLiveFlush();
+
+    for (const timer of this.copyTimers.values()) {
+      window.clearTimeout(timer);
+    }
+    this.copyTimers.clear();
+
+    this.modelCtrl?.destroy();
   }
 
   openForAgent(id: string): void {
@@ -378,10 +402,10 @@ export class TaskBoardPanel {
   }
 
   private scheduleLiveFlush(): void {
-    if (this.liveRafId !== null) return;
+    if (this.destroyed || this.liveRafId !== null) return;
     this.liveRafId = window.requestAnimationFrame(() => {
       this.liveRafId = null;
-      this.flushLiveOutput();
+      if (!this.destroyed) this.flushLiveOutput();
     });
   }
 
@@ -705,6 +729,17 @@ export class TaskBoardPanel {
     });
   }
 
+  private applyCopyFeedback(btn: HTMLButtonElement): void {
+    const existingTimer = this.copyTimers.get(btn);
+    if (existingTimer !== undefined) window.clearTimeout(existingTimer);
+    btn.innerHTML = `${icon('check', 14)} Скопировано`;
+    const timer = window.setTimeout(() => {
+      this.copyTimers.delete(btn);
+      btn.innerHTML = `${icon('copy', 14)} Копировать`;
+    }, COPY_FEEDBACK_MS);
+    this.copyTimers.set(btn, timer);
+  }
+
   private handleCodeCopy(btn: HTMLButtonElement): void {
     const block = btn.closest('.code-block');
     const codeEl = block?.querySelector('pre code') ?? btn.parentElement?.nextElementSibling?.querySelector('code');
@@ -712,18 +747,12 @@ export class TaskBoardPanel {
     if (!text) return;
 
     void copyToClipboard(text).then((ok) => {
+      if (this.destroyed) return;
       if (!ok) {
         showToast('Не удалось скопировать код', 'warn');
         return;
       }
-      const existingTimer = this.copyTimers.get(btn);
-      if (existingTimer !== undefined) window.clearTimeout(existingTimer);
-      btn.innerHTML = `${icon('check', 14)} Скопировано`;
-      const timer = window.setTimeout(() => {
-        this.copyTimers.delete(btn);
-        btn.innerHTML = `${icon('copy', 14)} Копировать`;
-      }, COPY_FEEDBACK_MS);
-      this.copyTimers.set(btn, timer);
+      this.applyCopyFeedback(btn);
     });
   }
 
@@ -825,18 +854,12 @@ export class TaskBoardPanel {
     if (!text) return;
 
     void copyToClipboard(text).then((ok) => {
+      if (this.destroyed) return;
       if (!ok) {
         showToast('Выделите текст для копирования', 'warn');
         return;
       }
-      const existingTimer = this.copyTimers.get(btn);
-      if (existingTimer !== undefined) window.clearTimeout(existingTimer);
-      btn.innerHTML = `${icon('check', 14)} Скопировано`;
-      const timer = window.setTimeout(() => {
-        this.copyTimers.delete(btn);
-        btn.innerHTML = `${icon('copy', 14)} Копировать`;
-      }, COPY_FEEDBACK_MS);
-      this.copyTimers.set(btn, timer);
+      this.applyCopyFeedback(btn);
     });
   }
 
@@ -1177,7 +1200,7 @@ export class TaskBoardPanel {
         <div class="note"><strong>${icon('warn', 14)} ${esc(heading)}</strong></div>
         <p class="note">Инструкция для ${esc(OS_LABEL[this.os])}: ${esc(hint)}</p>
         <div class="row">
-          <button type="button" class="btn small" data-scan-cli ${store.scanning ? 'disabled' : ''}>${icon('search', 14)} ${scanLabel}</button>
+          <button type="button" class="btn small" data-scan-cli ${store.scanning ? 'disabled' : ''}>${icon('search', 14)} ${esc(scanLabel)}</button>
           ${safeUrl ? `<a class="btn small" href="${esc(safeUrl)}" target="_blank" rel="noopener noreferrer">Документация</a>` : ''}
         </div>
       </div>
@@ -1359,9 +1382,14 @@ export class TaskBoardPanel {
       return;
     }
 
+    const donationHref = safeHref(DONATION_URL);
+    const supportBody = donationHref
+      ? `Вы выполнили ${esc(String(count))} ${pluralTasks(count)}. Если приложение помогает в работе, проект можно поддержать: <a href="${esc(donationHref)}" target="_blank" rel="noopener noreferrer">Поддержать на Lava.top</a>`
+      : `Вы выполнили ${esc(String(count))} ${pluralTasks(count)}.`;
+
     this.supportNotice.hidden = false;
     this.supportNotice.innerHTML = `
-      <span>${icon('heart', 14)} Вы выполнили ${count} ${pluralTasks(count)}. Если приложение помогает в работе, проект можно поддержать: <a href="${DONATION_URL}" target="_blank" rel="noopener noreferrer">Поддержать на Lava.top</a></span>
+      <span>${icon('heart', 14)} ${supportBody}</span>
       <button type="button" class="support-dismiss" data-act="dismiss-support" aria-label="Скрыть уведомление">${icon('close', 14)}</button>
     `;
   }
@@ -1448,7 +1476,7 @@ export class TaskBoardPanel {
       .map(
         (t) => `<article class="conversation-turn" data-turn="${esc(t.id)}">
           <div class="message user">
-            <div class="message-label">Вы, ${esc(new Date(t.createdAt).toLocaleString())}${t.continues ? ' (продолжение)' : ''}</div>
+            <div class="message-label">Вы, ${esc(new Date(t.createdAt).toLocaleString('ru-RU'))}${t.continues ? ' (продолжение)' : ''}</div>
             <div class="message-body">${messageHtml(t.prompt)}</div>
           </div>
           <div class="message assistant">

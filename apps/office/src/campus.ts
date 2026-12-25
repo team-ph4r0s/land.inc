@@ -1,33 +1,23 @@
 import { Container, Graphics, Text } from 'pixi.js';
 import { box, depth, diamond, iso } from './iso';
-import type { Tile } from './layout';
+import {
+  BENCHES,
+  BIKE_RACK,
+  CAMPUS_BOUNDS,
+  CAMPUS_OBSTACLES,
+  LAMPS,
+  TABLES,
+  TREES,
+  type GridTile,
+} from './campus-layout';
 
-/** The campus is part of the same world as the office, including camera fitting. */
-export const CAMPUS_BOUNDS = { minX: 0, minY: 0, maxX: 32, maxY: 30 };
+export { CAMPUS_BOUNDS, CAMPUS_OBSTACLES };
 
 const SLAB_H = 9;
-const TREES: Tile[] = [
-  { x: 1, y: 19 }, { x: 8, y: 20 }, { x: 15, y: 20 }, { x: 23, y: 20 },
-  { x: 30, y: 2 }, { x: 30, y: 12 }, { x: 26, y: 16 }, { x: 30, y: 21 },
-];
-const BENCHES: Tile[] = [{ x: 16, y: 22 }, { x: 21, y: 22 }, { x: 26, y: 12 }];
-const TABLES: Tile[] = [{ x: 3, y: 20 }, { x: 6, y: 22 }];
-const LAMPS: Tile[] = [{ x: 2, y: 24 }, { x: 23, y: 24 }];
-const BIKE_RACK: Tile[] = [{ x: 18, y: 24 }, { x: 19, y: 24 }, { x: 20, y: 24 }];
 const RIPPLES: readonly { x: number; y: number; rx: number; ry: number; phase: number }[] = [
   { x: 27, y: 7, rx: 12, ry: 4.8, phase: 0 },
   { x: 28.5, y: 8.4, rx: 13, ry: 5, phase: 0.34 },
   { x: 26.9, y: 8.6, rx: 10.5, ry: 4.2, phase: 0.68 },
-];
-
-const area = (x: number, y: number, w: number, h: number): Tile[] =>
-  Array.from({ length: w * h }, (_, i) => ({ x: x + i % w, y: y + Math.floor(i / w) }));
-
-/** Footprints shared with navigation; the central entrance and crossing stay clear. */
-export const CAMPUS_OBSTACLES: Tile[] = [
-  ...TREES, ...BENCHES.flatMap((t) => area(t.x, t.y, 2, 1)),
-  ...TABLES.flatMap((t) => area(t.x, t.y, 2, 2)), ...BIKE_RACK,
-  ...area(26, 6, 4, 4), ...LAMPS,
 ];
 
 interface Palette {
@@ -402,7 +392,7 @@ function drawNightPools(g: Graphics): void {
   pool(11.5, 19.1, 68, 30, 0xffe09c, 0.09, 0.09);
 }
 
-function drawTree(g: Graphics, t: Tile, p: Palette): void {
+function drawTree(g: Graphics, t: GridTile, p: Palette): void {
   const tp = iso(t.x + 0.5, t.y + 0.5);
   box(g, t.x + 0.15, t.y + 0.15, 0.7, 0.7, 7, p.planter);
   g.moveTo(tp.x, tp.y - 6).lineTo(tp.x, tp.y - 61).stroke({ color: p.trunk, width: 7 });
@@ -413,7 +403,7 @@ function drawTree(g: Graphics, t: Tile, p: Palette): void {
   g.circle(tp.x - 9, tp.y - 84, 12).fill({ color: p.leafHi, alpha: p.leafHiAlpha });
 }
 
-function drawBenchHalf(g: Graphics, t: Tile, side: 0 | 1, p: Palette): void {
+function drawBenchHalf(g: Graphics, t: GridTile, side: 0 | 1, p: Palette): void {
   const x = t.x + side;
   const w = side === 0 ? 1.01 : 1;
   const legX = side === 0 ? t.x + 0.2 : t.x + 1.6;
@@ -426,7 +416,7 @@ function drawCafeChair(g: Graphics, x: number, y: number, p: Palette): void {
   box(g, x, y, 0.4, 0.55, 13, p.chair);
 }
 
-function drawCafeTable(g: Graphics, t: Tile, p: Palette): void {
+function drawCafeTable(g: Graphics, t: GridTile, p: Palette): void {
   box(g, t.x + 0.7, t.y + 0.7, 0.15, 0.15, 22, p.metal);
   box(g, t.x + 0.25, t.y + 0.25, 1.1, 1.1, 3, p.cream, 22);
   const tp = iso(t.x + 0.8, t.y + 0.8);
@@ -436,7 +426,7 @@ function drawCafeTable(g: Graphics, t: Tile, p: Palette): void {
   g.moveTo(tp.x - 51, tp.y - 65).lineTo(tp.x + 51, tp.y - 65).stroke({ color: p.umbrellaRib, width: 1 });
 }
 
-function drawLamp(g: Graphics, t: Tile, p: Palette): void {
+function drawLamp(g: Graphics, t: GridTile, p: Palette): void {
   const lp = iso(t.x + 0.5, t.y + 0.5);
   box(g, t.x + 0.35, t.y + 0.35, 0.3, 0.3, 5, p.metal);
   g.moveTo(lp.x, lp.y - 4).lineTo(lp.x, lp.y - 80).lineTo(lp.x + 14, lp.y - 80).stroke({ color: p.metal, width: 3 });
@@ -444,7 +434,7 @@ function drawLamp(g: Graphics, t: Tile, p: Palette): void {
   g.rect(lp.x + 9, lp.y - 77, 14, 3).fill(p.lampBulb);
 }
 
-function drawBicycle(g: Graphics, t: Tile, p: Palette): void {
+function drawBicycle(g: Graphics, t: GridTile, p: Palette): void {
   const bp = iso(t.x + 0.5, t.y + 0.5);
   g.roundRect(bp.x - 16, bp.y - 19, 28, 22, 7).stroke({ color: p.bikeStand, width: 3 });
   for (const dx of [-13, 13]) g.ellipse(bp.x + dx, bp.y - 8, 8, 10).stroke({ color: p.metal, width: 2 });

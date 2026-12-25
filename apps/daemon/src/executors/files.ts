@@ -431,6 +431,12 @@ function versionedBins(root: string, suffix: readonly string[]): string[] {
     .map((version) => join(root, version, ...suffix));
 }
 
+function envAbsoluteDir(value?: string): string | undefined {
+  if (!value) return undefined;
+  const clean = stripQuotes(value);
+  return clean && isAbsolute(clean) ? clean : undefined;
+}
+
 /** Global package-manager and toolchain bin folders across Windows, macOS, and Linux. */
 export function npmGlobalBins(name: string): string[] {
   const home = homedir();
@@ -442,7 +448,10 @@ export function npmGlobalBins(name: string): string[] {
       process.env.APPDATA && join(process.env.APPDATA, 'npm'),
       process.env.LOCALAPPDATA && join(process.env.LOCALAPPDATA, 'npm'),
       join(home, 'AppData', 'Roaming', 'npm'),
+      envAbsoluteDir(process.env.NVM_SYMLINK),
+      envAbsoluteDir(process.env.PNPM_HOME),
       join(local, 'pnpm'),
+      envAbsoluteDir(process.env.VOLTA_HOME) && join(envAbsoluteDir(process.env.VOLTA_HOME)!, 'bin'),
       join(local, 'Volta', 'bin'),
       join(userProfile, '.volta', 'bin'),
       join(userProfile, '.bun', 'bin'),
@@ -453,22 +462,41 @@ export function npmGlobalBins(name: string): string[] {
       ...cachedLoginShellDirs,
     ];
   } else {
-    const nvmDir = process.env.NVM_DIR?.trim() || join(home, '.nvm');
+    const xdgData = envAbsoluteDir(process.env.XDG_DATA_HOME);
+    const voltaHome = envAbsoluteDir(process.env.VOLTA_HOME);
+    const nvmRoots = dedupePaths([envAbsoluteDir(process.env.NVM_DIR), join(home, '.nvm')], true);
+    const fnmRoots = dedupePaths([
+      envAbsoluteDir(process.env.FNM_DIR),
+      join(home, '.fnm'),
+      join(home, '.local', 'share', 'fnm'),
+      xdgData && join(xdgData, 'fnm'),
+      process.platform === 'darwin' ? join(home, 'Library', 'Application Support', 'fnm') : undefined,
+    ], true);
     dirs = [
       '/opt/homebrew/bin',
       '/usr/local/bin',
       '/home/linuxbrew/.linuxbrew/bin',
       '/snap/bin',
+      '/var/lib/flatpak/exports/bin',
+      join(home, '.local', 'share', 'flatpak', 'exports', 'bin'),
+      xdgData && join(xdgData, 'flatpak', 'exports', 'bin'),
       join(home, '.npm-global', 'bin'),
       join(home, '.local', 'bin'),
+      voltaHome && join(voltaHome, 'bin'),
       join(home, '.volta', 'bin'),
       join(home, '.bun', 'bin'),
       join(home, '.cargo', 'bin'),
+      envAbsoluteDir(process.env.PNPM_HOME),
       join(home, 'Library', 'pnpm'),
       join(home, '.local', 'share', 'pnpm'),
-      ...versionedBins(join(nvmDir, 'versions', 'node'), ['bin']),
-      ...versionedBins(join(home, '.fnm', 'node-versions'), ['installation', 'bin']),
+      xdgData && join(xdgData, 'pnpm'),
+      ...nvmRoots.flatMap((root) => [
+        join(root, 'current', 'bin'),
+        ...versionedBins(join(root, 'versions', 'node'), ['bin']),
+      ]),
+      ...fnmRoots.flatMap((root) => versionedBins(join(root, 'node-versions'), ['installation', 'bin'])),
       join(home, '.local', 'share', 'mise', 'shims'),
+      xdgData && join(xdgData, 'mise', 'shims'),
       join(home, '.asdf', 'shims'),
       ...cachedLoginShellDirs,
     ];

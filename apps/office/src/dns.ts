@@ -181,15 +181,24 @@ export class DnsPanel {
   private needsRead = true;
   private online = false;
   private active = false;
+  private destroyed = false;
+  private readonly onDnsOpen = (): void => {
+    this.active = true;
+    if (!this.state && !this.pending && this.online) this.request('read');
+  };
 
   constructor(el: HTMLElement, send: (message: ClientMessage) => boolean) {
     this.el = el;
     this.send = send;
-    el.addEventListener('dns-open', () => {
-      this.active = true;
-      if (!this.state && !this.pending && this.online) this.request('read');
-    });
+    el.addEventListener('dns-open', this.onDnsOpen);
     this.render();
+  }
+
+  destroy(): void {
+    if (this.destroyed) return;
+    this.destroyed = true;
+    this.active = false;
+    this.el.removeEventListener('dns-open', this.onDnsOpen);
   }
 
   setOnline(online: boolean): void {
@@ -301,7 +310,7 @@ export class DnsPanel {
       : '';
 
     const adapterOptions = this.state?.adapters
-      .map((a) => `<option value="${esc(a.id)}" ${a.id === this.selected ? 'selected' : ''}>${esc(a.name)} (#${a.index})</option>`)
+      .map((a) => `<option value="${esc(a.id)}" ${a.id === this.selected ? 'selected' : ''}>${esc(a.name)} (#${esc(String(a.index))})</option>`)
       .join('') ?? '';
 
     const adapterDetails = adapter

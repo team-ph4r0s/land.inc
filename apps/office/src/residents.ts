@@ -12,6 +12,39 @@ const CUSTOM_ARM_ACTIONS: ReadonlySet<Action> = new Set<Action>([
   'pocket', 'help', 'spot',
 ]);
 
+const ENERGETIC_ACTIONS: ReadonlySet<Action> = new Set<Action>(['juggle', 'dance', 'wave', 'scooter']);
+
+const STATIC_ACTIONS: ReadonlySet<Action> = new Set<Action>([
+  'watch', 'read', 'coffee', 'phone', 'pocket', 'snack', 'glasses', 'yawn',
+  'stretch', 'flex', 'sneak', 'highfive', 'walk',
+]);
+
+const LOW_FREQ_ACTIONS: Partial<Record<Action, number>> = {
+  breathe: 4,
+  faces: 4,
+  shrug: 6,
+  balance: 6,
+  polish: 6,
+  laugh: 6,
+  chat: 6,
+  dumbbell: 6,
+  help: 6,
+  spot: 6,
+  cheer: 8,
+  recover: 8,
+  stumble: 8,
+};
+
+function residentAnimBucket(action: Action, moving: boolean, calm: boolean, t: number): number {
+  if (calm) return 0;
+  if (action === 'scooter') return Math.floor(t * 18);
+  if (moving) return Math.floor(t * 16);
+  if (ENERGETIC_ACTIONS.has(action)) return Math.floor(t * (action === 'wave' ? 16 : 20));
+  if (STATIC_ACTIONS.has(action)) return 0;
+  const hz = LOW_FREQ_ACTIONS[action] ?? 0;
+  return hz > 0 ? Math.floor(t * hz) : 0;
+}
+
 function usesCustomArms(action: Action, acting: boolean): boolean {
   return action === 'scooter' || (acting && CUSTOM_ARM_ACTIONS.has(action));
 }
@@ -38,7 +71,8 @@ class ResidentSprite {
   private caption: Text;
   private hover = false;
   private dark = false;
-  private lastKey = '';
+  private lastBodyKey = '';
+  private lastPlateKey = '';
   private onTap: () => void;
   private onOver: () => void;
   private onOut: () => void;
@@ -57,8 +91,8 @@ class ResidentSprite {
     this.view.eventMode = 'static';
     this.view.cursor = 'pointer';
     this.onTap = greet;
-    this.onOver = () => { this.hover = true; this.lastKey = ''; };
-    this.onOut = () => { this.hover = false; this.lastKey = ''; };
+    this.onOver = () => { this.hover = true; this.lastPlateKey = ''; };
+    this.onOut = () => { this.hover = false; this.lastPlateKey = ''; };
     this.view.on('pointertap', this.onTap);
     this.view.on('pointerover', this.onOver);
     this.view.on('pointerout', this.onOut);
@@ -71,7 +105,7 @@ class ResidentSprite {
     const pal = platePalette(dark);
     this.name.style.fill = pal.name;
     this.caption.style.fill = pal.caption;
-    this.lastKey = '';
+    this.lastPlateKey = '';
   }
 
   paint(t: number, calm: boolean, zoom: number, speaker: boolean, socialSlot?: number): void {
@@ -89,12 +123,35 @@ class ResidentSprite {
     this.view.zIndex = depth(cx, cy) + 5;
 
     const captionText = r.moving ? (a === 'scooter' ? r.text : `${look.name} гуляет по офису`) : r.text;
-    const animKey = calm ? 'calm' : `${Math.floor(t * 30)}:${Math.floor(r.age * 30)}`;
-    const renderKey = `${animKey}|${a}|${r.moving ? 1 : 0}|${r.facing}|${captionText}|${detail ? 1 : 0}|${socialSlot ?? -1}|${this.dark ? 1 : 0}`;
-    if (renderKey === this.lastKey) return;
-    this.lastKey = renderKey;
+    const plateKey = `${captionText}|${detail ? 1 : 0}|${socialSlot ?? -1}|${this.dark ? 1 : 0}`;
+    if (plateKey !== this.lastPlateKey) {
+      this.lastPlateKey = plateKey;
+      const pal = platePalette(this.dark);
+      const labelY = -52 - (socialSlot ?? 0) * 17;
+      this.name.y = labelY;
+      this.caption.text = captionText;
+      this.caption.y = labelY - 18;
+      this.caption.visible = detail;
+      this.plate.clear();
+      this.plate
+        .roundRect(-this.name.width / 2 - 6, labelY - 16, this.name.width + 12, 20, 5)
+        .fill({ color: pal.bg, alpha: 0.95 })
+        .stroke({ width: 1, color: pal.border, alpha: 0.9 });
+      if (detail) {
+        this.plate
+          .roundRect(-96, this.caption.y - this.caption.height - 5, 192, this.caption.height + 8, 5)
+          .fill({ color: pal.bg, alpha: 0.95 })
+          .stroke({ width: 1, color: pal.border, alpha: 0.9 });
+      }
+    }
 
-    const age = calm ? 0.4 : r.age;
+    const bodyBucket = residentAnimBucket(a, r.moving, calm, t);
+    const putAway = (a === 'pocket' || a === 'dumbbell') && (r.text.includes('Убирает') || r.text.includes('снова в кармане'));
+    const bodyKey = `${calm ? 1 : 0}|${bodyBucket}|${a}|${r.moving ? 1 : 0}|${r.facing}|${socialSlot ?? -1}|${putAway ? 1 : 0}`;
+    if (bodyKey === this.lastBodyKey) return;
+    this.lastBodyKey = bodyKey;
+
+    const age = calm || bodyBucket === 0 ? 0.4 : r.age;
     const wave = Math.sin(age * 8);
     const slow = Math.sin(age * 3);
     let expression: Pose['expression'];
@@ -109,7 +166,7 @@ class ResidentSprite {
 
     const hideArms = usesCustomArms(a, acting);
     const pose: ResidentPose = {
-      t: calm ? 0 : t,
+      t: calm || bodyBucket === 0 ? 0 : t,
       activity: acting && a === 'coffee' ? 'idle' : a === 'chat' || a === 'laugh' ? 'talk' : 'think',
       walking: r.moving && a !== 'scooter' && !calm,
       seated: false,
@@ -236,24 +293,6 @@ class ResidentSprite {
         }
       }
     }
-
-    const pal = platePalette(this.dark);
-    const labelY = -52 - (socialSlot ?? 0) * 17;
-    this.name.y = labelY;
-    this.caption.text = captionText;
-    this.caption.y = labelY - 18;
-    this.caption.visible = detail;
-    this.plate.clear();
-    this.plate
-      .roundRect(-this.name.width / 2 - 6, labelY - 16, this.name.width + 12, 20, 5)
-      .fill({ color: pal.bg, alpha: 0.95 })
-      .stroke({ width: 1, color: pal.border, alpha: 0.9 });
-    if (detail) {
-      this.plate
-        .roundRect(-96, this.caption.y - this.caption.height - 5, 192, this.caption.height + 8, 5)
-        .fill({ color: pal.bg, alpha: 0.95 })
-        .stroke({ width: 1, color: pal.border, alpha: 0.9 });
-    }
   }
 
   destroy(): void {
@@ -262,7 +301,7 @@ class ResidentSprite {
     this.view.off('pointerout', this.onOut);
     try {
       this.view.removeFromParent();
-      if (!this.view.destroyed) this.view.destroy({ children: true, texture: true, context: true });
+      if (!this.view.destroyed) this.view.destroy({ children: true, texture: true, context: true, style: true });
     } catch {
       // Ignore already-destroyed Pixi nodes during teardown.
     }

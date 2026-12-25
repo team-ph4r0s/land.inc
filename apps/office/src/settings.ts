@@ -327,13 +327,29 @@ function revertSettingsPatch(current: LandSettings, previous: LandSettings, patc
   return next;
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function safeIntAttr(value: unknown, fallback: number, min: number, max: number): string {
+  const num = typeof value === 'number' ? value : Number(value);
+  const rounded = Number.isFinite(num) ? Math.round(num) : fallback;
+  const clamped = Math.min(max, Math.max(min, rounded));
+  return esc(String(clamped));
+}
+
 function isValidBackup(raw: unknown): raw is BackupFile {
-  if (!raw || typeof raw !== 'object') return false;
-  const candidate = raw as Record<string, unknown>;
+  if (!isPlainObject(raw)) return false;
   return (
-    candidate.format === 'land-backup' &&
-    typeof candidate.version === 'string' &&
-    VALID_BACKUP_VERSIONS.has(candidate.version)
+    raw.format === 'land-backup' &&
+    typeof raw.version === 'string' &&
+    VALID_BACKUP_VERSIONS.has(raw.version) &&
+    isPlainObject(raw.settings) &&
+    Array.isArray(raw.agents) &&
+    Array.isArray(raw.presets) &&
+    Array.isArray(raw.conversations)
   );
 }
 
@@ -926,7 +942,7 @@ export class SettingsPanel {
             <label for="setting-mcp-compact">Порог сжатия контекста (символов)</label>
             <small>При превышении объёма ранние сообщения сжимаются</small>
           </div>
-          <input id="setting-mcp-compact" type="number" data-setting="mcp.compactThresholdChars" value="${s.mcp.compactThresholdChars}" step="10000" min="50000" />
+          <input id="setting-mcp-compact" type="number" data-setting="mcp.compactThresholdChars" value="${safeIntAttr(s.mcp.compactThresholdChars, 300_000, 50_000, 2_000_000)}" step="10000" min="50000" />
         </div>
         <div class="mcp-checks-grid">${cardsHtml}</div>
       </div>
@@ -941,7 +957,7 @@ export class SettingsPanel {
             <label for="setting-max-concurrent">Параллельный лимит задач (1–8)</label>
             <small>Сколько агентов могут работать одновременно</small>
           </div>
-          <input id="setting-max-concurrent" type="number" min="1" max="8" value="${s.teams.maxConcurrentTasks}" data-setting="teams.maxConcurrentTasks" />
+          <input id="setting-max-concurrent" type="number" min="1" max="8" value="${safeIntAttr(s.teams.maxConcurrentTasks, 3, 1, 8)}" data-setting="teams.maxConcurrentTasks" />
         </div>
 
         <div class="settings-row">
@@ -965,7 +981,7 @@ export class SettingsPanel {
             <label for="setting-capture-limit">Лимит захвата вывода (символов)</label>
             <small>От 200 000 до 2 000 000 символов в памяти</small>
           </div>
-          <input id="setting-capture-limit" type="number" min="200000" max="2000000" step="50000" value="${s.teams.captureLimitChars}" data-setting="teams.captureLimitChars" />
+          <input id="setting-capture-limit" type="number" min="200000" max="2000000" step="50000" value="${safeIntAttr(s.teams.captureLimitChars, 400_000, 200_000, 2_000_000)}" data-setting="teams.captureLimitChars" />
         </div>
       </div>
     `;

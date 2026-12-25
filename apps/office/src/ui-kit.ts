@@ -403,6 +403,8 @@ function customPlaceholder(executor: Executor): string {
   if (executor === 'ollama') return 'Например: qwen2.5-coder:32b';
   if (executor === 'gemini') return 'Например: gemini-2.5-pro';
   if (executor === 'claude') return 'Например: claude-sonnet-4-6';
+  if (executor === 'codex') return 'Например: gpt-5.4 или o4-mini';
+  if (executor === 'antigravity') return 'Например: gemini-2.5-pro или gemini-3.1-pro-high';
   return 'Идентификатор модели';
 }
 

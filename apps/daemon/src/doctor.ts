@@ -521,6 +521,7 @@ export class DoctorService {
   private readonly providersCacheTtlMs: number;
   private providersCache?: ProviderInfo[];
   private providersCachedAt = 0;
+  private providersCacheHasAuth = false;
   private providersPending?: Promise<ProviderInfo[]>;
   private providersEpoch = 0;
 
@@ -554,11 +555,12 @@ export class DoctorService {
     this.providersEpoch += 1;
     this.providersCache = this.executors.map((executor) => inspectProviderSync(executor));
     this.providersCachedAt = Date.now();
+    this.providersCacheHasAuth = false;
     return this.providersCache;
   }
 
   async providersAsync(force = false): Promise<ProviderInfo[]> {
-    if (!force && this.hasFreshCache() && this.providersCache) {
+    if (!force && this.providersCacheHasAuth && this.hasFreshCache() && this.providersCache) {
       return this.providersCache;
     }
     if (!force && this.providersPending) {
@@ -580,6 +582,7 @@ export class DoctorService {
         if (epoch === this.providersEpoch) {
           this.providersCache = result;
           this.providersCachedAt = Date.now();
+          this.providersCacheHasAuth = true;
         }
         return result;
       })

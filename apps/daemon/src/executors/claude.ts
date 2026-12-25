@@ -75,7 +75,7 @@ export class ClaudeExecutor implements Executor {
       return { available: false, models, note: formatAuthNote(cmd) };
     }
     if (!cached && !this.override) {
-      void this.checkAuthAsync();
+      void this.checkAuthAsync().catch(() => {});
     }
     return { available: true, models };
   }
@@ -101,13 +101,18 @@ export class ClaudeExecutor implements Executor {
     if (this.authInFlight) return this.authInFlight;
 
     const generation = this.authGeneration;
-    const promise = probeAuthStatus(cmd, env).then((result) => {
-      if (this.authGeneration === generation) {
-        this.authCache = { at: Date.now(), result };
-        this.authInFlight = undefined;
-      }
-      return result;
-    });
+    const promise = probeAuthStatus(cmd, env)
+      .then((result) => {
+        if (this.authGeneration === generation) {
+          this.authCache = { at: Date.now(), result };
+        }
+        return result;
+      })
+      .finally(() => {
+        if (this.authInFlight === promise) {
+          this.authInFlight = undefined;
+        }
+      });
     this.authInFlight = promise;
     return promise;
   }

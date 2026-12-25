@@ -132,20 +132,20 @@ function parseAgentImport(raw: unknown): { draft?: AgentProfileDraft; error?: st
 
   const name = typeof raw.name === 'string' ? raw.name.trim() : '';
   if (!name || name.length > MAX_AGENT_NAME_LEN) {
-    return { error: 'Укажите корректное имя сотрудника в поле name' };
+    return { error: 'Укажите корректное имя сотрудника' };
   }
 
   if (typeof raw.executor !== 'string' || !EXECUTOR_SET.has(raw.executor)) {
-    return { error: `Поле executor должно быть одним из: ${EXECUTOR_IDS.join(', ')}` };
+    return { error: `Укажите поддерживаемого провайдера: ${providersHint()}` };
   }
 
   if (typeof raw.role !== 'string' || !VALID_ROLES.has(raw.role)) {
-    return { error: 'Поле role содержит недопустимую роль сотрудника' };
+    return { error: 'Указана недопустимая роль сотрудника' };
   }
 
   const model = typeof raw.model === 'string' ? raw.model.trim() : '';
   if (!model || model.length > MAX_MODEL_ID_LEN) {
-    return { error: 'Укажите корректный идентификатор модели в поле model' };
+    return { error: 'Укажите корректное название модели' };
   }
 
   const mcp: McpId[] = Array.isArray(raw.mcp)
@@ -286,7 +286,7 @@ function renderJournal(
         entry.kind === 'user' ? 'Вы' : entry.kind === 'assistant' ? 'Агент' : 'Событие';
       return `
         <div class="entry ${esc(entry.kind)}">
-          <span>${esc(new Date(entry.at).toLocaleTimeString())}, ${author}</span>
+          <span>${esc(new Date(entry.at).toLocaleTimeString('ru-RU'))}, ${author}</span>
           ${esc(entry.text)}
         </div>
       `;
@@ -321,7 +321,8 @@ function renderTabButton(tab: WorkspaceTab): string {
  * and accessible slide-over drawers for Settings, DNS, and Updates.
  */
 export class Sidebar {
-  private pending = false;
+  private renderRafId: number | null = null;
+  private destroyed = false;
   private online = false;
   private count = 0;
   private running = 0;
@@ -575,7 +576,12 @@ export class Sidebar {
   }
 
   private activateSettingsSectionButton(section: string): boolean {
-    const selector = `[data-sec="${section}"], [data-section="${section}"], [data-settings-section="${section}"]`;
+    const escaped =
+      typeof CSS !== 'undefined' && CSS.escape
+        ? CSS.escape(section)
+        : section.replace(/[^a-zA-Z0-9_-]/g, '');
+    if (!escaped) return false;
+    const selector = `[data-sec="${escaped}"], [data-section="${escaped}"], [data-settings-section="${escaped}"]`;
     const btn = this.settingsPane.querySelector<HTMLButtonElement>(selector);
     if (!btn) return false;
     btn.click();
@@ -639,12 +645,13 @@ export class Sidebar {
     logs: Map<string, LogEntry[]>,
     selected?: string,
   ): void {
+    if (this.destroyed) return;
     this.last = [states, logs, selected];
-    if (this.pending) return;
-    this.pending = true;
-    requestAnimationFrame(() => {
-      this.pending = false;
-      this.render(states, logs, selected);
+    if (this.renderRafId !== null) return;
+    this.renderRafId = requestAnimationFrame(() => {
+      this.renderRafId = null;
+      if (this.destroyed || !this.last) return;
+      this.render(...this.last);
     });
   }
 
@@ -1031,6 +1038,12 @@ export class Sidebar {
   }
 
   destroy(): void {
+    if (this.destroyed) return;
+    this.destroyed = true;
+    if (this.renderRafId !== null) {
+      cancelAnimationFrame(this.renderRafId);
+      this.renderRafId = null;
+    }
     window.clearInterval(this.tickTimer);
     document.removeEventListener('keydown', this.handleDocumentKeydown);
     this.unsubAgents();

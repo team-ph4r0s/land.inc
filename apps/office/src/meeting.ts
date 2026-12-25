@@ -193,6 +193,9 @@ export class MeetingPanel {
 
   private streamPreviews = new Map<string, string>();
   private streamStatuses = new Map<string, string>();
+  private runsStreamRafId: number | null = null;
+  private unsubscribers: Array<() => void> = [];
+  private destroyed = false;
   private folderModal: FolderModalState | null = null;
   private stepPickers = new Map<number, ModelSelectController>();
   private painted = new WeakMap<HTMLElement, string>();
@@ -203,8 +206,20 @@ export class MeetingPanel {
     this.onShowAgent = onShowAgent;
     this.bindEvents();
     this.render();
-    store.on('teams', () => { this.teamRuns = store.teamRuns; this.render(); });
-    store.on('agents', () => this.render());
+    this.unsubscribers.push(
+      store.on('teams', () => { this.teamRuns = store.teamRuns; this.render(); }),
+      store.on('agents', () => this.render()),
+    );
+  }
+
+  /** Release store subscriptions, pending animation frames, and active model pickers. */
+  destroy(): void {
+    if (this.destroyed) return;
+    this.destroyed = true;
+    for (const unsub of this.unsubscribers) unsub();
+    this.unsubscribers.length = 0;
+    this.cancelRunsStreamFlush();
+    this.destroyStepPickers();
   }
 
   get running(): number {
@@ -274,17 +289,17 @@ export class MeetingPanel {
 
   /** Forward live streaming output chunks for running step tasks. */
   streamChunk(taskId: string, chunk: string): void {
-    if (!taskId || !chunk || !this.isTaskInRunningStep(taskId)) return;
+    if (this.destroyed || !taskId || !chunk || !this.isTaskInRunningStep(taskId)) return;
     const next = ((this.streamPreviews.get(taskId) ?? '') + chunk).slice(-MAX_STREAM_PREVIEW_CHARS);
     this.setBoundedMapEntry(this.streamPreviews, taskId, next);
-    this.patch('runs', `${this.renderTeamRuns()}${this.renderCollabsHistory()}`);
+    this.scheduleRunsStreamFlush();
   }
 
   /** Forward live streaming status hints for running step tasks. */
   streamStatus(taskId: string, status: string): void {
-    if (!taskId || !status || !this.isTaskInRunningStep(taskId)) return;
+    if (this.destroyed || !taskId || !status || !this.isTaskInRunningStep(taskId)) return;
     this.setBoundedMapEntry(this.streamStatuses, taskId, status.slice(0, 160));
-    this.patch('runs', `${this.renderTeamRuns()}${this.renderCollabsHistory()}`);
+    this.scheduleRunsStreamFlush();
   }
 
   addStepFromEmployee(agentId: string): void {
@@ -312,6 +327,22 @@ export class MeetingPanel {
       if (oldest !== undefined) map.delete(oldest);
     }
     map.set(key, value);
+  }
+
+  private scheduleRunsStreamFlush(): void {
+    if (this.destroyed || this.runsStreamRafId !== null) return;
+    this.runsStreamRafId = window.requestAnimationFrame(() => {
+      this.runsStreamRafId = null;
+      if (this.destroyed) return;
+      this.patch('runs', `${this.renderTeamRuns()}${this.renderCollabsHistory()}`);
+    });
+  }
+
+  private cancelRunsStreamFlush(): void {
+    if (this.runsStreamRafId !== null) {
+      window.cancelAnimationFrame(this.runsStreamRafId);
+      this.runsStreamRafId = null;
+    }
   }
 
   private modelLabel = (executor: Executor, id: string): string =>
@@ -342,6 +373,8 @@ export class MeetingPanel {
   }
 
   private render(): void {
+    if (this.destroyed) return;
+    this.cancelRunsStreamFlush();
     if (!this.el.querySelector(':scope > .meeting-container')) {
       this.el.innerHTML = `<div class="meeting-container">
         <div data-region="header"></div>

@@ -24,7 +24,17 @@ const LEGACY_HTTP_BASE = `http://127.0.0.1:${DAEMON_PORT}`;
 const LEGACY_WS_URL = `ws://127.0.0.1:${DAEMON_PORT}`;
 const WS_PROTOCOL_TOKEN_PATTERN = /^[A-Za-z0-9!#$%&'*+\-.^_`|~]+$/;
 const INVALID_TOKEN_CHAR_PATTERN = /[\s\x00-\x1f\x7f]/;
-const BLOCKED_ERROR_PATTERN = /blocked|extension/i;
+const BLOCKED_ERROR_PATTERN = /blocked|blocker|extension/i;
+const EXTENSION_URL_PATTERN = /^(?:chrome|moz|safari|safari-web|ms-browser)-extension:/i;
+const WS_CLOSE_ABNORMAL = 1006;
+const WS_HANDSHAKE_BLOCKED_THRESHOLD = 2;
+
+const EXTENSION_BLOCKED_DETAIL =
+  'Отключите блокировщик рекламы или щиты браузера (uBlock, AdGuard, Privacy Badger, Brave Shields) для 127.0.0.1 и обновите страницу';
+const WS_HANDSHAKE_BLOCKED_DETAIL =
+  'Токен получен, но постоянное соединение отклонено. Отключите блокировщик рекламы или щиты браузера для 127.0.0.1 и обновите страницу';
+const FORBIDDEN_ORIGIN_DETAIL =
+  'Откройте интерфейс по адресу 127.0.0.1 или проверьте, не блокирует ли расширение заголовки запроса';
 
 export type ConnectionState =
   | 'connecting'
@@ -57,6 +67,7 @@ export type SendFn = ((m: ClientMessage) => boolean) & {
 interface ResolvedTarget {
   wsUrl: string;
   displayEndpoint: string;
+  sameOrigin: boolean;
   protocols?: string[];
 }
 
@@ -170,9 +181,23 @@ function appendTokenQuery(baseUrl: string, token: string): string {
   return `${baseUrl}${sep}token=${encodeURIComponent(token)}`;
 }
 
+function isHostLoaded(): boolean {
+  return typeof window !== 'undefined' && window.location.host.length > 0;
+}
+
+function isBrowserOnline(): boolean {
+  return typeof navigator === 'undefined' || navigator.onLine !== false;
+}
+
+function isExtensionBlockedError(error: unknown): boolean {
+  const name = error instanceof Error ? error.name : '';
+  const message = error instanceof Error ? error.message : '';
+  return name === 'SecurityError' || BLOCKED_ERROR_PATTERN.test(message);
+}
+
 function classifyHttpStatus(status: number): { state: ConnectionState; detail: string } {
   if (status === 403) {
-    return { state: 'forbidden_origin', detail: 'Доступ с этого адреса отклонён' };
+    return { state: 'forbidden_origin', detail: FORBIDDEN_ORIGIN_DETAIL };
   }
   if (status === 401) {
     return { state: 'auth_failed', detail: 'Не удалось подтвердить сессию' };
@@ -188,20 +213,23 @@ function classifyFetchError(
   if (timedOut) {
     return { state: 'daemon_unreachable', detail: 'Превышено время ожидания ответа службы' };
   }
-  const name = error instanceof Error ? error.name : '';
-  const message = error instanceof Error ? error.message : '';
-  const hostLoaded = typeof window !== 'undefined' && window.location.host.length > 0;
-  if (sameOrigin && hostLoaded && (name === 'SecurityError' || BLOCKED_ERROR_PATTERN.test(message))) {
+  if (sameOrigin && isHostLoaded() && isExtensionBlockedError(error)) {
     return {
       state: 'extension_blocked',
-      detail: 'Запрос заблокирован расширением браузера или политикой безопасности',
+      detail: EXTENSION_BLOCKED_DETAIL,
     };
   }
   return { state: 'daemon_unreachable', detail: 'Не удалось связаться со службой' };
 }
 
-function isOpaqueResponse(res: Response): boolean {
-  return res.type === 'opaque' || res.type === 'opaqueredirect' || res.type === 'error';
+function isExtensionBlockedResponse(res: Response): boolean {
+  return (
+    res.type === 'opaque'
+    || res.type === 'opaqueredirect'
+    || res.type === 'error'
+    || res.status === 0
+    || (typeof res.url === 'string' && EXTENSION_URL_PATTERN.test(res.url))
+  );
 }
 
 async function fetchTokenFromUrl(
@@ -222,12 +250,11 @@ async function fetchTokenFromUrl(
       cache: 'no-store',
       signal: parentController.signal,
     });
-    const hostLoaded = typeof window !== 'undefined' && window.location.host.length > 0;
-    if (sameOrigin && hostLoaded && isOpaqueResponse(res)) {
+    if (sameOrigin && isHostLoaded() && isExtensionBlockedResponse(res)) {
       return {
         ok: false,
         state: 'extension_blocked',
-        detail: 'Запрос заблокирован расширением браузера',
+        detail: EXTENSION_BLOCKED_DETAIL,
       };
     }
     if (!res.ok) {
@@ -264,6 +291,7 @@ async function resolveConnectionTarget(controller: AbortController): Promise<Tok
       target: {
         wsUrl: appendTokenQuery(customWsUrl, res.token),
         displayEndpoint: custom.displayEndpoint,
+        sameOrigin: false,
       },
     };
   }
@@ -284,6 +312,7 @@ async function resolveConnectionTarget(controller: AbortController): Promise<Tok
       target: {
         wsUrl: sameOrigin.wsUrl,
         displayEndpoint: sameOrigin.displayEndpoint,
+        sameOrigin: true,
         protocols: [WS_SUBPROTOCOL_APP, `${WS_SUBPROTOCOL_TOKEN_PREFIX}${primary.token}`],
       },
     };
@@ -300,6 +329,7 @@ async function resolveConnectionTarget(controller: AbortController): Promise<Tok
     target: {
       wsUrl: appendTokenQuery(LEGACY_WS_URL, legacy.token),
       displayEndpoint: LEGACY_WS_URL,
+      sameOrigin: false,
     },
   };
 }
@@ -336,6 +366,7 @@ export function createConnection(
   let isConnecting = false;
   let closed = false;
   let attempt = 0;
+  let consecutiveWsHandshakeFailures = 0;
   let activeGeneration = 0;
   let lastReceivedAt = 0;
   let currentEndpoint = getCurrentDisplayEndpoint();
@@ -453,6 +484,7 @@ export function createConnection(
       if (closed || gen !== activeGeneration) return;
 
       if (!tokenResult.ok) {
+        consecutiveWsHandshakeFailures = 0;
         attempt += 1;
         emitStatus(false, tokenResult.state, tokenResult.detail, Date.now());
         scheduleReconnect(computeBackoffMs(attempt, isDocumentHidden()));
@@ -464,11 +496,14 @@ export function createConnection(
       const socket = target.protocols
         ? new WebSocket(target.wsUrl, target.protocols)
         : new WebSocket(target.wsUrl);
+      let opened = false;
       ws = socket;
 
       socket.onopen = () => {
         if (closed || socket !== ws) return;
+        opened = true;
         attempt = 0;
+        consecutiveWsHandshakeFailures = 0;
         startHeartbeat(socket);
         emitStatus(true, 'connected');
       };
@@ -494,11 +529,27 @@ export function createConnection(
         stopHeartbeat();
         ws = null;
         if (event.code === WS_CLOSE_TOKEN_ROTATED || event.code === WS_CLOSE_UNAUTHORIZED) {
+          consecutiveWsHandshakeFailures = 0;
           emitStatus(false, 'auth_failed', 'Сессия обновлена, выполняется переподключение', Date.now());
           scheduleReconnect(TOKEN_ROTATED_RETRY_MS);
           return;
         }
         attempt += 1;
+        if (!opened && event.code === WS_CLOSE_ABNORMAL) {
+          consecutiveWsHandshakeFailures += 1;
+          if (
+            target.sameOrigin
+            && isHostLoaded()
+            && isBrowserOnline()
+            && consecutiveWsHandshakeFailures >= WS_HANDSHAKE_BLOCKED_THRESHOLD
+          ) {
+            emitStatus(false, 'extension_blocked', WS_HANDSHAKE_BLOCKED_DETAIL, Date.now());
+            scheduleReconnect(computeBackoffMs(attempt, isDocumentHidden()));
+            return;
+          }
+        } else {
+          consecutiveWsHandshakeFailures = 0;
+        }
         emitStatus(false, 'reconnecting', 'Соединение прервано, выполняется переподключение', Date.now());
         scheduleReconnect(computeBackoffMs(attempt, isDocumentHidden()));
       };
@@ -508,10 +559,11 @@ export function createConnection(
       };
     } catch (error) {
       if (closed || gen !== activeGeneration) return;
-      const name = error instanceof Error ? error.name : '';
-      const state: ConnectionState = name === 'SecurityError' ? 'extension_blocked' : 'daemon_unreachable';
-      const detail = state === 'extension_blocked'
-        ? 'Подключение заблокировано расширением браузера или политикой безопасности'
+      consecutiveWsHandshakeFailures = 0;
+      const blocked = isExtensionBlockedError(error);
+      const state: ConnectionState = blocked ? 'extension_blocked' : 'daemon_unreachable';
+      const detail = blocked
+        ? EXTENSION_BLOCKED_DETAIL
         : 'Не удалось открыть соединение со службой';
       attempt += 1;
       emitStatus(false, state, detail, Date.now());
@@ -527,6 +579,7 @@ export function createConnection(
   const reconnect = (): void => {
     if (closed) return;
     attempt = 0;
+    consecutiveWsHandshakeFailures = 0;
     activeGeneration += 1;
     clearRetryTimer();
     stopHeartbeat();
@@ -576,6 +629,7 @@ export function createConnection(
   const close = (): void => {
     if (closed) return;
     closed = true;
+    consecutiveWsHandshakeFailures = 0;
     activeGeneration += 1;
     clearRetryTimer();
     stopHeartbeat();

@@ -239,7 +239,16 @@ export class TaskBoard extends EventEmitter<{ task: [Task]; stream: [StreamChunk
         this.storeFullResult(id, updatedFull);
         task.resultSize = updatedFull.length;
       }
-      task.result = next;
+      const preview = next.slice(0, PREVIEW_LIMIT);
+      task.result = preview;
+      task.resultPreview = preview;
+    } else if (next.length > PREVIEW_LIMIT) {
+      this.storeFullResult(id, next);
+      const preview = next.slice(0, PREVIEW_LIMIT);
+      task.result = preview;
+      task.resultPreview = preview;
+      task.resultSize = next.length;
+      task.resultTruncated = true;
     } else {
       task.result = next;
       task.resultPreview = next;
@@ -793,6 +802,18 @@ export class TaskBoard extends EventEmitter<{ task: [Task]; stream: [StreamChunk
     }
   }
 
+  private deleteResultFile(taskId: string): void {
+    const filePath = this.resultFilePath(taskId);
+    if (!filePath) return;
+    try {
+      rmSync(filePath, { force: true });
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'ENOENT') {
+        console.log(`[board] не удалось удалить результат задачи ${taskId}: ${(e as Error).message}`);
+      }
+    }
+  }
+
   private queueStream(taskId: string, chunk: string): void {
     if (!chunk) return;
     if (!this.shieldEnabled()) {
@@ -875,6 +896,8 @@ export class TaskBoard extends EventEmitter<{ task: [Task]; stream: [StreamChunk
         doneKept++;
         return true;
       }
+      this.full.delete(task.id);
+      this.deleteResultFile(task.id);
       return false;
     });
   }

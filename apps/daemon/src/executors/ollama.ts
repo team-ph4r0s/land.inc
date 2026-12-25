@@ -401,6 +401,12 @@ export class OllamaExecutor implements Executor {
 
     const httpRun: HttpRunHandle = {
       start(onDelta, onDone, signal) {
+        let doneCalled = false;
+        const finishOnce = (result: RunResult) => {
+          if (doneCalled) return;
+          doneCalled = true;
+          onDone(result);
+        };
         void runOllamaChat({
           baseUrl,
           fetchFn,
@@ -417,7 +423,15 @@ export class OllamaExecutor implements Executor {
             onDelta(clipped);
           },
           getText: () => accumulated,
-          onDone,
+          onDone: finishOnce,
+        }).catch(() => {
+          if (!doneCalled) {
+            try {
+              finishOnce({ ok: false, text: 'Внутренняя ошибка выполнения запроса к Ollama' });
+            } catch {
+              /* Ignore throwing listener so the background promise never rejects unhandled. */
+            }
+          }
         });
       },
     };
@@ -457,8 +471,6 @@ async function runOllamaChat(params: ChatRunParams): Promise<void> {
     return;
   }
 
-  params.onStart();
-
   const pendingLimit = Math.max(1_000_000, params.captureLimit * 4);
   let pending = '';
 
@@ -486,7 +498,10 @@ async function runOllamaChat(params: ChatRunParams): Promise<void> {
     return undefined;
   };
 
+  let started = false;
   try {
+    params.onStart();
+    started = true;
     const response = await params.fetchFn(`${params.baseUrl}/api/chat`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -549,6 +564,10 @@ async function runOllamaChat(params: ChatRunParams): Promise<void> {
   } catch (error) {
     if (params.signal.aborted || (error as { name?: string } | null)?.name === 'AbortError') {
       finish({ ok: false, text: 'Запрос к Ollama отменён' });
+      return;
+    }
+    if (!started) {
+      finish({ ok: false, text: 'Не удалось запустить обработчик ответа Ollama' });
       return;
     }
     finish({ ok: false, text: formatConnectionError(params.baseUrl, error) });

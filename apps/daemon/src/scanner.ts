@@ -5,7 +5,7 @@ import { homedir } from 'node:os';
 import { basename, delimiter, isAbsolute, join } from 'node:path';
 import type { Executor, ScanCandidate } from '@land/protocol';
 import { stripAnsi } from './ansi.ts';
-import { blockedWindowsApps, cliCommand, compareVersions } from './executors/files.ts';
+import { blockedWindowsApps, cliCommand, compareVersions, sanitizedChildEnv } from './executors/files.ts';
 import { killTree } from './process-supervisor.ts';
 
 /**
@@ -133,8 +133,10 @@ function runProbe(command: string, args: readonly string[], extraArgs: readonly 
   if (blockedWindowsApps(command) || args.some(blockedWindowsApps)) {
     return Promise.resolve({ ok: false, output: '', timedOut: false });
   }
+  const limitMs = Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.floor(timeoutMs) : PROBE_TIMEOUT_MS;
   return new Promise((resolve) => {
     let done = false;
+    let timedOut = false;
     let stdout = '';
     let stderr = '';
     const finish = (result: ProbeOutput) => {
@@ -150,23 +152,31 @@ function runProbe(command: string, args: readonly string[], extraArgs: readonly 
         windowsHide: true,
         detached: !win,
         stdio: ['ignore', 'pipe', 'pipe'],
+        env: sanitizedChildEnv(),
       });
     } catch {
       resolve({ ok: false, output: '', timedOut: false });
       return;
     }
     const timer = setTimeout(() => {
-      killTree(child);
-      finish({ ok: false, output: '', timedOut: true });
-    }, timeoutMs);
+      if (done) return;
+      timedOut = true;
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      killTree(child, false, () => finish({ ok: false, output: '', timedOut: true }));
+    }, limitMs);
     child.stdout?.setEncoding('utf8').on('data', (chunk: string) => {
-      if (stdout.length < MAX_PROBE_OUTPUT_CHARS) stdout += chunk;
+      if (stdout.length < MAX_PROBE_OUTPUT_CHARS) stdout += chunk.slice(0, MAX_PROBE_OUTPUT_CHARS - stdout.length);
     });
     child.stderr?.setEncoding('utf8').on('data', (chunk: string) => {
-      if (stderr.length < MAX_PROBE_OUTPUT_CHARS) stderr += chunk;
+      if (stderr.length < MAX_PROBE_OUTPUT_CHARS) stderr += chunk.slice(0, MAX_PROBE_OUTPUT_CHARS - stderr.length);
     });
-    child.once('error', () => finish({ ok: false, output: '', timedOut: false }));
+    child.once('error', () => {
+      if (timedOut) return;
+      finish({ ok: false, output: '', timedOut: false });
+    });
     child.once('close', (code) => {
+      if (timedOut) return;
       const output = stripAnsi([stdout, stderr].filter(Boolean).join('\n'));
       finish({ ok: code === 0, output, timedOut: false });
     });
@@ -234,7 +244,7 @@ export function places(executor: Executor, env: NodeJS.ProcessEnv = process.env,
   const seen = new Set<string>();
   const add = (source: string, depth: number, ...dirs: (string | undefined)[]) => {
     for (const raw of dirs) {
-      const dir = raw?.replace(/^"|"$/g, '');
+      const dir = raw?.replace(/^"|"$/g, '').trim();
       if (!dir || !isAbsolute(dir)) continue;
       const key = `${depth}\0${normalizeFsKey(dir)}`;
       if (seen.has(key)) continue;
@@ -253,15 +263,26 @@ export function places(executor: Executor, env: NodeJS.ProcessEnv = process.env,
     add('nvm', 1, env.NVM_HOME ?? join(roaming, 'nvm'));
     add('scoop', 2, join(home, 'scoop', 'apps', SPECS[executor].name));
   } else {
+    const rawXdgData = env.XDG_DATA_HOME?.replace(/^"|"$/g, '').trim();
+    const xdgData = rawXdgData && isAbsolute(rawXdgData) ? rawXdgData : undefined;
     const nvmRoots = [...new Set([env.NVM_DIR, join(home, '.nvm')].filter((dir): dir is string => !!dir))];
-    const fnmRoots = [...new Set([env.FNM_DIR, join(home, '.fnm')].filter((dir): dir is string => !!dir))];
+    const fnmRoots = [...new Set([
+      env.FNM_DIR,
+      join(home, '.fnm'),
+      join(home, '.local', 'share', 'fnm'),
+      xdgData && join(xdgData, 'fnm'),
+      mac ? join(home, 'Library', 'Application Support', 'fnm') : undefined,
+    ].filter((dir): dir is string => !!dir))];
     add('npm', 0,
       join(home, '.npm-global', 'bin'), join(home, '.local', 'bin'),
       env.PNPM_HOME, mac ? join(home, 'Library', 'pnpm') : join(home, '.local', 'share', 'pnpm'),
+      xdgData && join(xdgData, 'pnpm'),
       env.VOLTA_HOME && join(env.VOLTA_HOME, 'bin'), join(home, '.volta', 'bin'),
       join(home, '.bun', 'bin'), join(home, '.cargo', 'bin'),
-      join(home, '.local', 'share', 'mise', 'shims'), join(home, '.asdf', 'shims'),
-      ...(mac ? ['/opt/homebrew/bin', '/usr/local/bin'] : ['/usr/local/bin', '/home/linuxbrew/.linuxbrew/bin', '/snap/bin']));
+      join(home, '.local', 'share', 'mise', 'shims'), xdgData && join(xdgData, 'mise', 'shims'), join(home, '.asdf', 'shims'),
+      ...(mac
+        ? ['/opt/homebrew/bin', '/usr/local/bin']
+        : ['/usr/local/bin', '/home/linuxbrew/.linuxbrew/bin', '/snap/bin', '/var/lib/flatpak/exports/bin', join(home, '.local', 'share', 'flatpak', 'exports', 'bin'), xdgData && join(xdgData, 'flatpak', 'exports', 'bin')]));
     for (const root of nvmRoots) {
       add('nvm', 0, join(root, 'current', 'bin'));
       add('nvm', 3, join(root, 'versions', 'node'));

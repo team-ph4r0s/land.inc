@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -27,9 +27,17 @@ import {
 } from '../../office/src/utils.ts';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = resolve(HERE, '../../..');
 const OFFICE_DIR = resolve(HERE, '../../office');
 const OFFICE_SRC_DIR = join(OFFICE_DIR, 'src');
 const OFFICE_INDEX_PATH = join(OFFICE_DIR, 'index.html');
+
+const FORBIDDEN_AI_MARKERS = [
+  'Syberia',
+  'Co-Authored-By',
+  "Codex's work",
+  'ghostoftheeleven/land.inc',
+] as const;
 
 const OS_KEYS: readonly ClientOs[] = ['windows', 'macos', 'linux'];
 
@@ -182,6 +190,11 @@ test('detectOs identifies windows, macos and linux from userAgent and platform',
   assert.equal(detectOs('Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0)', 'MacIntel'), 'macos');
   assert.equal(detectOs('Mozilla/5.0 (iPhone; CPU iPhone OS 17_0)', ''), 'macos');
   assert.equal(detectOs('Mozilla/5.0 (iPad; CPU OS 17_0 like Mac OS X)', ''), 'macos');
+  assert.equal(detectOs('', 'Darwin/23.0'), 'macos');
+  assert.equal(detectOs('Darwin/23.0', ''), 'macos');
+  assert.equal(detectOs('darwin', ''), 'macos');
+  assert.notEqual(detectOs('', 'Darwin/23.0'), 'windows');
+  assert.notEqual(detectOs('darwin', ''), 'windows');
   assert.equal(detectOs('Mozilla/5.0 (X11; Linux x86_64)', 'Linux x86_64'), 'linux');
   assert.equal(detectOs('Mozilla/5.0 (Android 14; Mobile)', ''), 'linux');
   assert.equal(detectOs('', ''), 'linux');
@@ -562,19 +575,12 @@ test('office html and ts sources contain zero banned neuroslop phrases or leaked
 });
 
 test('office html and ts sources contain zero AI-authoring traces', () => {
-  const forbiddenMarkers = [
-    'Syberia',
-    'Co-Authored-By',
-    "Codex's work",
-    'ghostoftheeleven/land.inc',
-  ];
-
   const hits: string[] = [];
   for (const file of officeTextFiles()) {
     const lines = file.content.split(/\r?\n/);
     for (let i = 0; i < lines.length; i += 1) {
       const line = lines[i];
-      for (const marker of forbiddenMarkers) {
+      for (const marker of FORBIDDEN_AI_MARKERS) {
         if (line.includes(marker)) {
           hits.push(`${file.name}:${i + 1} contains "${marker}"`);
         }
@@ -583,6 +589,67 @@ test('office html and ts sources contain zero AI-authoring traces', () => {
   }
 
   assert.deepEqual(hits, []);
+});
+
+test('repository licensing, attribution, version and hygiene invariants hold', () => {
+  assert.equal(existsSync(join(REPO_ROOT, '.claude')), false, '.claude directory must not exist in repo root');
+  assert.equal(
+    existsSync(join(REPO_ROOT, 'docs', 'REDESIGN.md')),
+    false,
+    'docs/REDESIGN.md must not exist in repo root',
+  );
+
+  const licensePath = join(REPO_ROOT, 'LICENSE');
+  assert.equal(existsSync(licensePath), true, 'LICENSE must exist in repo root');
+  const license = readFileSync(licensePath, 'utf8');
+  for (const required of [
+    'GNU GENERAL PUBLIC LICENSE',
+    'Version 3',
+    'Section 7(b)',
+    'https://github.com/team-ph4r0s/land.inc',
+    'https://app.lava.top/pharosteam',
+  ]) {
+    assert.ok(license.includes(required), `LICENSE missing required text: ${required}`);
+  }
+
+  const noticePath = join(REPO_ROOT, 'NOTICE');
+  assert.equal(existsSync(noticePath), true, 'NOTICE must exist in repo root');
+  const notice = readFileSync(noticePath, 'utf8');
+  for (const required of [
+    'ghostoftheeleven',
+    'Johnny-Wickky',
+    'team-ph4r0s',
+    'https://app.lava.top/pharosteam',
+  ]) {
+    assert.ok(notice.includes(required), `NOTICE missing required text: ${required}`);
+  }
+
+  const readmePath = join(REPO_ROOT, 'README.md');
+  assert.equal(existsSync(readmePath), true, 'README.md must exist in repo root');
+  const readme = readFileSync(readmePath, 'utf8');
+  for (const required of [
+    'https://github.com/team-ph4r0s/land.inc',
+    'ghostoftheeleven',
+    'Johnny-Wickky',
+    'https://app.lava.top/pharosteam',
+    'GPL-3.0-or-later',
+  ]) {
+    assert.ok(readme.includes(required), `README.md missing required text: ${required}`);
+  }
+  assert.doesNotMatch(readme, /img\.shields\.io\/badge\/[^\s)]*MIT/i, 'README.md must not contain an MIT badge');
+  assert.doesNotMatch(readme, /\blicense[-\s:]*MIT\b/i, 'README.md must not declare MIT license');
+  for (const marker of FORBIDDEN_AI_MARKERS) {
+    assert.equal(readme.includes(marker), false, `README.md must not contain "${marker}"`);
+  }
+
+  const versionPath = join(REPO_ROOT, 'VERSION');
+  assert.equal(existsSync(versionPath), true, 'VERSION must exist in repo root');
+  assert.equal(readFileSync(versionPath, 'utf8').trim(), '2.0.0');
+
+  const pkgPath = join(REPO_ROOT, 'package.json');
+  assert.equal(existsSync(pkgPath), true, 'package.json must exist in repo root');
+  const pkg = JSON.parse(readFileSync(pkgPath, 'utf8')) as { version?: unknown };
+  assert.equal(pkg.version, '2.0.0');
 });
 
 test('donation URL is defined in utils.ts and referenced in board.ts, settings.ts and updates.ts', () => {

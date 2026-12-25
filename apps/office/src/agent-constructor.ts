@@ -215,6 +215,13 @@ function parseStringArray(
   return { ok: true, value: items };
 }
 
+function safeIntAttr(value: unknown, fallback: number, min: number, max: number): string {
+  const num = typeof value === 'number' ? value : Number(value);
+  const rounded = Number.isFinite(num) ? Math.round(num) : fallback;
+  const clamped = Math.min(max, Math.max(min, rounded));
+  return esc(String(clamped));
+}
+
 function parseImportedAdvanced(
   raw: unknown,
   executor: Executor,
@@ -640,8 +647,8 @@ export function openAgentConstructor(options: {
             <div class="constructor-field">
               <span>Бюджет контекста (символов)</span>
               <div class="budget-row">
-                <input type="number" name="maxInputChars" min="1" max="${MAX_BUDGET_CHARS}" step="1" value="${currentAdvanced.contextBudget.maxInputChars}" aria-label="Максимум символов на входе" placeholder="Вход" />
-                <input type="number" name="maxOutputChars" min="1" max="${MAX_BUDGET_CHARS}" step="1" value="${currentAdvanced.contextBudget.maxOutputChars}" aria-label="Максимум символов на выходе" placeholder="Выход" />
+                <input type="number" name="maxInputChars" min="1" max="${MAX_BUDGET_CHARS}" step="1" value="${safeIntAttr(currentAdvanced.contextBudget.maxInputChars, DEFAULT_ADVANCED.contextBudget.maxInputChars, 1, MAX_BUDGET_CHARS)}" aria-label="Максимум символов на входе" placeholder="Вход" />
+                <input type="number" name="maxOutputChars" min="1" max="${MAX_BUDGET_CHARS}" step="1" value="${safeIntAttr(currentAdvanced.contextBudget.maxOutputChars, DEFAULT_ADVANCED.contextBudget.maxOutputChars, 1, MAX_BUDGET_CHARS)}" aria-label="Максимум символов на выходе" placeholder="Выход" />
               </div>
             </div>
 

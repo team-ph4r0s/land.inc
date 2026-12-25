@@ -81,6 +81,10 @@ const OWN_ORIGINS = new Set([
   `http://[::1]:${port}`,
 ]);
 const hasDist = (): boolean => existsSync(DIST_INDEX);
+process.on('unhandledRejection', (reason) => {
+  console.warn('[land] unhandledRejection:', reason instanceof Error ? reason.message : String(reason));
+});
+
 const store = new Store();
 
 if (args.includes('--demo')) startDemo(store);
@@ -125,7 +129,7 @@ const board = new TaskBoard(store, {
     try {
       const next = Math.min(MAX_COMPLETED_TASKS, (getSettings().general.completedTasksCount ?? 0) + 1);
       settings.update({ general: { completedTasksCount: next } });
-      broadcast(settingsMessage(false));
+      void settingsMessageAsync(false).then(broadcast).catch(() => {});
     } catch (error) {
       console.warn(`[land] Не удалось обновить счётчик выполненных задач: ${(error as Error).message}`);
     }
@@ -357,15 +361,20 @@ const server = createServer((req, res) => {
   if (req.method === 'POST' && url.pathname === '/hook') {
     let body = '';
     req.setEncoding('utf8');
+    req.on('error', () => {
+      if (!res.destroyed) res.destroy();
+    });
     req.on('data', (chunk: string) => {
+      if (res.headersSent || res.writableEnded) return;
       body += chunk;
       if (body.length > 256 * 1024) {
+        if (res.headersSent || res.writableEnded) return;
         res.writeHead(413).end();
         req.destroy();
       }
     });
     req.on('end', () => {
-      if (res.writableEnded) return;
+      if (res.headersSent || res.writableEnded) return;
       try {
         onClaudeHook(JSON.parse(body));
       } catch {
@@ -493,7 +502,7 @@ const heartbeatTimer = setInterval(() => {
       continue;
     }
     aliveSockets.set(ws, false);
-    if (ws.readyState === ws.OPEN) ws.ping();
+    if (ws.readyState === ws.OPEN) ws.ping(undefined, undefined, () => {});
   }
 }, HEARTBEAT_INTERVAL_MS).unref();
 wss.on('close', () => clearInterval(heartbeatTimer));
@@ -501,11 +510,25 @@ wss.on('error', (error: NodeJS.ErrnoException) => {
   console.error(`[land] Ошибка WebSocket-сервера: ${error.message}`);
 });
 
-const send = (ws: WebSocket, msg: ServerMessage) => ws.readyState === ws.OPEN && ws.send(JSON.stringify(msg));
-const broadcast = (msg: ServerMessage) => {
+const send = (ws: WebSocket, msg: ServerMessage): void => {
+  if (ws.readyState !== ws.OPEN) return;
+  try {
+    ws.send(JSON.stringify(msg));
+  } catch {
+    // Socket may have closed between readyState check and send.
+  }
+};
+const broadcast = (msg: ServerMessage): void => {
   if (!clients.size) return;
   const data = JSON.stringify(msg);
-  for (const ws of clients) if (ws.readyState === ws.OPEN) ws.send(data);
+  for (const ws of clients) {
+    if (ws.readyState !== ws.OPEN) continue;
+    try {
+      ws.send(data);
+    } catch {
+      // Socket may have closed mid-iteration.
+    }
+  }
 };
 const reportCreatedTask = (ws: WebSocket, task: ReturnType<TaskBoard['create']>, requestId?: string): void => {
   if (task.status === 'failed') {
@@ -548,7 +571,7 @@ async function preconvertTaskAttachments(rawTask: unknown): Promise<Map<string, 
   if (!cwd || !isAbsolute(cwd) || isForbiddenPath(cwd)) return preconverted;
   const seen = new Set<string>();
   for (const item of rawAttachments) {
-    if (typeof item !== 'string' || !BINARY_DOC_EXT_RE.test(item)) continue;
+    if (typeof item !== 'string') continue;
     let resolvedPath: string;
     try {
       resolvedPath = attachmentPath(cwd, item);
@@ -796,13 +819,13 @@ if (fake)
 
 server.listen(port, '127.0.0.1', () => {
   console.log(`[land] демон запущен: ws://127.0.0.1:${port}`);
-  void refreshModels();
+  void refreshModels().catch((e) => console.warn('[land]', e instanceof Error ? e.message : String(e)));
   void cleanupLegacyMcpArtifacts().then((removed) => {
     if (removed.length > 0) console.log(`[land] Удалено устаревших артефактов MCP: ${removed.length}`);
   }).catch((error: unknown) => {
     console.warn(`[land] Не удалось очистить устаревшие артефакты MCP: ${(error as Error).message}`);
   });
-  void mcp.detect().then(() => { if (!fake) return mcp.installBundled(); });
+  void mcp.detect().then(() => { if (!fake) return mcp.installBundled(); }).catch((e) => console.warn('[land]', e instanceof Error ? e.message : String(e)));
 });
-setTimeout(() => void updates.check(), 10_000).unref();
-setInterval(() => void updates.check(), 4 * 60 * 60_000).unref();
+setTimeout(() => void updates.check().catch((e) => console.warn('[land]', e instanceof Error ? e.message : String(e))), 10_000).unref();
+setInterval(() => void updates.check().catch((e) => console.warn('[land]', e instanceof Error ? e.message : String(e))), 4 * 60 * 60_000).unref();

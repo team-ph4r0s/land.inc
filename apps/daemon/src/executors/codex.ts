@@ -324,15 +324,18 @@ export class CodexExecutor implements Executor {
       return { ...(await this.authInflight.promise) };
     }
     const gen = this.generation;
-    const promise = runLoginStatus(cmd).then((result) => {
-      if (this.generation === gen) {
-        this.authCache = { key, at: Date.now(), result };
-      }
-      if (this.authInflight?.promise === promise) {
-        this.authInflight = undefined;
-      }
-      return result;
-    });
+    const promise = runLoginStatus(cmd)
+      .then((result) => {
+        if (this.generation === gen) {
+          this.authCache = { key, at: Date.now(), result };
+        }
+        return result;
+      })
+      .finally(() => {
+        if (this.authInflight?.promise === promise) {
+          this.authInflight = undefined;
+        }
+      });
     this.authInflight = { key, gen, promise };
     return { ...(await promise) };
   }

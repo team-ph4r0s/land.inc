@@ -1,5 +1,5 @@
 import type { Activity } from '@land/protocol';
-import { CAMPUS_BOUNDS, CAMPUS_OBSTACLES } from './campus';
+import { CAMPUS_BOUNDS, CAMPUS_OBSTACLES } from './campus-layout';
 
 /** Office floor plan in tile coordinates. */
 export const W = 24;

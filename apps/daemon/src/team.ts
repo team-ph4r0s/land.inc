@@ -4,7 +4,7 @@ import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { ALLOWED_CLI_FLAGS, EXECUTOR_IDS, ROLE_LABEL, TEMPERATURE, isCustomModelId } from '@land/protocol';
 import type {
-  Access, AdvancedSettings, AgentProfile, ArtifactKind, BoardConfig, Executor, NewTeamRun,
+  Access, AdvancedSettings, AgentProfile, ArtifactKind, BoardConfig, Executor, McpId, NewTeamRun,
   OverflowStrategy, StepArtifact, StepKind, Task, TeamCheckpoint, TeamRun, TeamStep, TeamStepSpec,
   TemperaturePreset, Topology, Verdict, WorkflowPreset,
 } from '@land/protocol';
@@ -34,7 +34,7 @@ const SAFE_RUN_ID = /^[A-Za-z0-9_-]{1,128}$/;
 const VERDICT_RE = /ВЕРДИКТ\s*:\s*(APPROVED|NEEDS_REVISION)/gi;
 const FENCED_JSON_RE = /```(?:json)?\s*(\[[\s\S]*?\])\s*```/gi;
 const NON_RETRYABLE_RE =
-  /Agentic Shield|модель не найдена|не авторизован|не удалось остановить процессы|прошлый ход этого агента не удалось остановить|orphan/i;
+  /Agentic Shield|модель не найдена|не авторизован|не удалось остановить процессы|прошлый ход этого агента не удалось остановить|orphan|CLI не найден|Исполнитель недоступен|ОС запретила запуск|EACCES|EPERM/i;
 const RUN_RESTARTED = 'Демон перезапустили во время шага. Продолжите с этого шага — прошлые шаги сохранены.';
 const STOPPED = 'Остановлено пользователем';
 const FALLBACK_SUBTASK = 'Выполни свою часть по плану тимлида.';
@@ -67,8 +67,8 @@ type Pending = { runId: string; step: number; timer?: ReturnType<typeof setTimeo
 
 export interface RunnerBoard {
   config(): { executors: Partial<BoardConfig['executors']> };
-  create(input: NewTaskLike): Task;
-  createQueued?(input: NewTaskLike): Task;
+  create(input: NewTaskLike, from?: undefined, options?: { queueIfBusy?: boolean; agentMcp?: readonly McpId[] }): Task;
+  createQueued?(input: NewTaskLike, from?: undefined): Task;
   cancel?(id: string): void;
   fullResult?(id: string): string | undefined;
 }
@@ -310,6 +310,12 @@ export function createTeamRunner(board: RunnerBoard, options: RunnerOptions = {}
   const hasPendingTask = (runId: string) => [...pending.values()].some((p) => p.runId === runId);
   const hasPendingForStep = (runId: string, stepIndex: number) => [...pending.values()].some((p) => p.runId === runId && p.step === stepIndex);
   const busy = (run: TeamRun) => hasPendingTask(run.id) || (retryTimers.get(run.id)?.size ?? 0) > 0;
+
+  function clearPendingTimer(p: Pending) {
+    if (!p.timer) return;
+    clearTimeout(p.timer);
+    p.timer = undefined;
+  }
 
   function clearRetryTimers(runId: string, stepIndex?: number) {
     const byStep = retryTimers.get(runId);
@@ -602,14 +608,25 @@ export function createTeamRunner(board: RunnerBoard, options: RunnerOptions = {}
     }
     try {
       const input: NewTaskLike = { prompt: stepPrompt(run, index, subtask), cwd: run.cwd, executor: step.executor, model: step.model, effort: step.effort, access: step.access };
+      const agent = step.agentId ? options.agents?.().find((a) => a.id === step.agentId) : undefined;
+      const agentMcp = agent && Array.isArray(agent.mcp) ? [...agent.mcp] : undefined;
       const parallelLaunch = (run.topology === 'council' || run.topology === 'manager') && step.kind === 'worker';
-      const task = parallelLaunch && board.createQueued ? board.createQueued(input) : board.create(input);
+      // Forward agentMcp through board.create because TaskBoard.createQueued currently accepts extras as its 3rd argument.
+      const task = parallelLaunch
+        ? agentMcp !== undefined
+          ? board.create(input, undefined, { queueIfBusy: true, agentMcp })
+          : board.createQueued
+            ? board.createQueued(input)
+            : board.create(input)
+        : agentMcp !== undefined
+          ? board.create(input, undefined, { agentMcp })
+          : board.create(input);
       if (task.status === 'failed') throw new Error(task.result ?? 'CLI не запустился');
       Object.assign(step, { status: 'running', taskId: task.id, error: undefined, attempts: step.attempts + 1 });
       run.current = index;
       const p: Pending = { runId: run.id, step: index, subtask };
       const timeout = step.advanced?.timeoutMs;
-      if (timeout) { p.timer = setTimeout(() => { p.timedOut = true; board.cancel?.(task.id); }, timeout); p.timer.unref?.(); }
+      if (timeout) { p.timer = setTimeout(() => { p.timer = undefined; p.timedOut = true; board.cancel?.(task.id); }, timeout); p.timer.unref?.(); }
       pending.set(task.id, p);
       options.onStage?.(structuredClone(run), structuredClone(step), stageText(step));
     } catch (e) {
@@ -621,7 +638,11 @@ export function createTeamRunner(board: RunnerBoard, options: RunnerOptions = {}
 
   function fail(run: TeamRun, index: number, reason: string) {
     clearRunTimers(run.id);
-    for (const [taskId, p] of pending) if (p.runId === run.id && p.step !== index) board.cancel?.(taskId);
+    for (const [taskId, p] of pending) {
+      if (p.runId !== run.id) continue;
+      clearPendingTimer(p);
+      if (p.step !== index) board.cancel?.(taskId);
+    }
     Object.assign(run, { status: 'failed', reason, current: index, finishedAt: Date.now() });
   }
   function settleStop(run: TeamRun) {
@@ -636,16 +657,18 @@ export function createTeamRunner(board: RunnerBoard, options: RunnerOptions = {}
     if (!p) return false;
     const run = find(p.runId);
     const step = run?.steps[p.step];
-    if (!run || !step) { pending.delete(task.id); return true; }
+    if (!run || !step) { clearPendingTimer(p); pending.delete(task.id); return true; }
     if (!['done', 'failed', 'cancelled'].includes(task.status)) return true;
     pending.delete(task.id);
-    if (p.timer) clearTimeout(p.timer);
+    clearPendingTimer(p);
     clearRetryTimers(run.id, p.step);
 
     if (task.status !== 'done') {
       const userStop = run.status === 'stopping' || (run.status === 'running' && task.status === 'cancelled' && !p.timedOut);
       if (userStop) run.status = 'stopping';
-      const error = p.timedOut ? `Тайм-аут шага (${Math.round((step.advanced?.timeoutMs ?? 0) / 60_000)} мин)` : task.result ?? 'Шаг завершился ошибкой';
+      const error = p.timedOut && task.orphans !== true
+        ? `Тайм-аут шага (${Math.round((step.advanced?.timeoutMs ?? 0) / 60_000)} мин)`
+        : task.result ?? 'Шаг завершился ошибкой';
       const retries = step.advanced?.retries ?? 0;
       if (!userStop && !isNonRetryableFailure(task, error) && run.status === 'running' && step.attempts <= retries) {
         step.status = 'waiting';
@@ -661,10 +684,17 @@ export function createTeamRunner(board: RunnerBoard, options: RunnerOptions = {}
         else again();
         return true;
       }
-      step.status = userStop ? 'cancelled' : 'failed';
-      step.error = userStop ? STOPPED : error;
-      if (userStop) settleStop(run);
-      else if (run.status === 'running') fail(run, p.step, `Шаг ${p.step + 1} (${step.title}): ${error}`);
+      const unconfirmedStop = userStop && task.orphans === true;
+      if (unconfirmedStop) {
+        step.status = 'failed';
+        step.error = error;
+        fail(run, p.step, `Шаг ${p.step + 1} (${step.title}): ${error}`);
+      } else {
+        step.status = userStop ? 'cancelled' : 'failed';
+        step.error = userStop ? STOPPED : error;
+        if (userStop) settleStop(run);
+        else if (run.status === 'running') fail(run, p.step, `Шаг ${p.step + 1} (${step.title}): ${error}`);
+      }
       changed(run);
       return true;
     }
@@ -755,7 +785,10 @@ export function createTeamRunner(board: RunnerBoard, options: RunnerOptions = {}
     if (!run || !live(run)) return;
     run.status = 'stopping';
     clearRunTimers(run.id);
-    for (const [taskId] of [...pending].filter(([, p]) => p.runId === id)) board.cancel?.(taskId);
+    for (const [taskId, p] of [...pending].filter(([, entry]) => entry.runId === id)) {
+      clearPendingTimer(p);
+      board.cancel?.(taskId);
+    }
     settleStop(run);
     changed(run);
   }

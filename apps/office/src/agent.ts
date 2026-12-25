@@ -126,6 +126,10 @@ function detectDarkTheme(): boolean {
   return typeof window !== 'undefined' && Boolean(window.matchMedia?.('(prefers-color-scheme: dark)').matches);
 }
 
+function detectReducedMotion(): boolean {
+  return typeof window !== 'undefined' && Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
+}
+
 function extractAppearance(raw: unknown): Partial<Appearance> | undefined {
   if (!raw || typeof raw !== 'object') return undefined;
   const obj = raw as Record<string, unknown>;
@@ -235,6 +239,10 @@ export class AgentSprite {
 
   private hover = false;
   private dark: boolean;
+  private calm: boolean;
+  private destroyed = false;
+  private readonly onOver: () => void;
+  private readonly onOut: () => void;
   /** How much the name plate says at the current zoom; see Office.setZoom. */
   private detail: Detail = 'full';
   /** Another plate is in the way: shrink to the icon unless this agent is the one in focus. */
@@ -283,6 +291,7 @@ export class AgentSprite {
     this.state = state;
     this.pos = { ...spawn };
     this.dark = detectDarkTheme();
+    this.calm = detectReducedMotion();
     const h = hash(state.id);
     this.skin = SKIN[h % SKIN.length];
     this.hair = HAIR[(h >>> 8) % HAIR.length];
@@ -330,8 +339,10 @@ export class AgentSprite {
     this.view.addChild(this.ring, this.body, this.namePlate, this.name, this.modelText, this.bubble);
     this.view.eventMode = 'static';
     this.view.cursor = 'pointer';
-    this.view.on('pointerover', () => this.setHover(true));
-    this.view.on('pointerout', () => this.setHover(false));
+    this.onOver = () => this.setHover(true);
+    this.onOut = () => this.setHover(false);
+    this.view.on('pointerover', this.onOver);
+    this.view.on('pointerout', this.onOut);
 
     this.relabel();
     this.updateHitArea();
@@ -340,6 +351,15 @@ export class AgentSprite {
 
   private theme(): AgentTheme {
     return this.dark ? DARK_THEME : LIGHT_THEME;
+  }
+
+  /** Freeze ambient/work redraw animations and indeterminate progress bars under reduced motion. */
+  setCalm(calm: boolean): void {
+    const next = Boolean(calm);
+    if (next === this.calm) return;
+    this.calm = next;
+    this.bodyDirty = true;
+    this.lastProgressKey = '';
   }
 
   /** Switch canvas typography, plates, bubbles, badges, and selection ring between light and dark themes. */
@@ -566,6 +586,7 @@ export class AgentSprite {
   }
 
   update(dt: number): void {
+    if (this.destroyed) return;
     this.t += dt;
     let step = SPEED * dt;
     while (step > 0 && this.path.length) {
@@ -600,7 +621,9 @@ export class AgentSprite {
     if (this.teamStage && bubbleOn) {
       const w = Math.max(46, Math.min(BUBBLE_MAX_PX, Math.ceil(this.bubbleText.width) + 20));
       const barW = Math.max(24, w - 20);
-      const progress = this.teamProgress > 0 ? this.teamProgress : (Math.sin(this.t * 3) + 1) / 2;
+      const progress = this.teamProgress > 0
+        ? this.teamProgress
+        : (this.calm ? 0.5 : (Math.sin(this.t * 3) + 1) / 2);
       const clamped = Math.min(1, Math.max(0.05, progress));
       const pKey = `${barW}|${Math.round(clamped * 40)}|${this.dark ? 1 : 0}`;
       if (pKey !== this.lastProgressKey) {
@@ -633,6 +656,7 @@ export class AgentSprite {
   }
 
   private animationBucket(kind: ReturnType<typeof describeModel>['kind'], mood: Mood | undefined, busyFor: number): number {
+    if (this.calm) return 0;
     const a = this.state.activity;
     if (this.walking) return Math.floor(this.t * 20);
     if (this.seated && a === 'write') return Math.floor(this.t * 16);
@@ -718,6 +742,24 @@ export class AgentSprite {
         this.ring.ellipse(0, 0, 16, 8).stroke({ width: 1.5, color: theme.ring, alpha: 0.55 });
       }
       this.lastRingKey = ringKey;
+    }
+  }
+
+  /** Detach pointer listeners and dispose all child graphics/text resources idempotently. */
+  destroy(): void {
+    if (this.destroyed) return;
+    this.destroyed = true;
+    try {
+      this.view.off('pointerover', this.onOver);
+      this.view.off('pointerout', this.onOut);
+    } catch {
+      // Ignore listener teardown errors on already-destroyed display objects.
+    }
+    try {
+      this.view.removeFromParent();
+      if (!this.view.destroyed) this.view.destroy({ children: true, texture: true, context: true, style: true });
+    } catch {
+      // Ignore already-destroyed Pixi nodes during teardown.
     }
   }
 }

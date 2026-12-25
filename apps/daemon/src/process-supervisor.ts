@@ -181,7 +181,9 @@ function killTreePosix(child: ChildProcess, pid: number, sync: boolean, done?: (
     child.removeListener('close', onExit);
     done?.(error);
   };
-  const onExit = (): void => finish();
+  const onExit = (): void => {
+    if (!isGroupAlive(pid)) finish();
+  };
 
   child.once('exit', onExit);
   child.once('close', onExit);

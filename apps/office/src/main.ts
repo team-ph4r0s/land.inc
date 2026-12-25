@@ -1,5 +1,6 @@
 import type { Application, Container } from 'pixi.js';
 import type {
+  AgentProfile,
   AgentState,
   ClientMessage,
   Collaboration,
@@ -71,7 +72,11 @@ interface PinchState {
 }
 
 type SafariGestureEvent = Event & { scale?: number; clientX?: number; clientY?: number };
-type ThemeableOffice = Office & { setTheme?: (dark: boolean) => void; destroy?: () => void };
+type ThemeableOffice = Office & {
+  setTheme?: (dark: boolean) => void;
+  setAgents?: (agents: AgentProfile[]) => void;
+  destroy?: () => void;
+};
 
 const THEME_KEY = 'land-theme';
 const THEME_COLOR_DARK = '#111513';
@@ -472,7 +477,10 @@ const shortcuts = mountShortcuts({
   onTab: (tab) => sidebar.show(tab),
   onNewTask: () => sidebar.openNewTask(),
   onOpenSettings: () => sidebar.show('settings'),
-  onEscape: () => sidebar.closeDrawers(),
+  onEscape: () => {
+    mcpMenu.close?.();
+    sidebar.closeDrawers();
+  },
   triggerEl: document.getElementById('shortcuts-toggle'),
 });
 
@@ -535,6 +543,22 @@ sidebar.onJoinTeam = (agent) => {
   sidebar.show('team');
 };
 
+function syncOfficeAppearances(agents: readonly AgentProfile[]): void {
+  if (!office) return;
+  office.setAgents?.([...agents]);
+  for (const profile of agents) {
+    if (!profile.appearance) continue;
+    office.agents.get(profile.id)?.setAppearance(profile.appearance);
+  }
+}
+
+function applyAgentAppearance(agentId: string): void {
+  if (!office) return;
+  const profile = store.agents.find((a) => a.id === agentId);
+  if (!profile?.appearance) return;
+  office.agents.get(agentId)?.setAppearance(profile.appearance);
+}
+
 function syncBoard(): void {
   board.setAgents(new Set(states.keys()));
   meeting.setAgents(new Set(states.keys()));
@@ -550,6 +574,7 @@ function handleServerMessage(m: ServerMessage): void {
       return;
     case 'agents':
       store.setAgents(m.agents);
+      syncOfficeAppearances(m.agents);
       return;
     case 'settings':
       lastStoreTheme = m.settings.general.theme;
@@ -567,7 +592,6 @@ function handleServerMessage(m: ServerMessage): void {
       return;
     case 'teams':
       latestTeamRuns = [...m.runs];
-      store.setTeams(m.runs, m.presets);
       meeting.setTeams(m.runs, m.presets);
       office?.setTeamRuns(m.runs);
       syncBoard();
@@ -708,10 +732,12 @@ function handleServerMessage(m: ServerMessage): void {
       for (const agent of m.agents) states.set(agent.id, agent);
       for (const [id, entries] of Object.entries(m.logs)) logs.set(id, entries);
       office?.reset(m.agents);
+      syncOfficeAppearances(store.agents);
       break;
     case 'upsert':
       states.set(m.agent.id, m.agent);
       office?.upsert(m.agent);
+      applyAgentAppearance(m.agent.id);
       break;
     case 'remove':
       states.delete(m.id);
@@ -811,24 +837,31 @@ listen(stage, 'keydown', (e) => {
   e.preventDefault();
 });
 
+function attachContextLossListeners(pixiApp: Application): void {
+  const canvas = pixiApp.canvas;
+
+  listen(canvas, 'webglcontextlost', (event) => {
+    event.preventDefault();
+    cancelCameraAnimation();
+    pixiApp?.ticker?.stop();
+    showWebglFallback('lost');
+  });
+
+  listen(canvas, 'webglcontextrestored', () => {
+    if (disposed) return;
+    hideWebglFallback();
+    repaintScene();
+    syncOfficeTheme(currentTheme() === 'dark');
+    preserveCameraOnResize();
+    pixiApp?.ticker?.start();
+  });
+}
+
 function attachCanvasInput(canvas: HTMLCanvasElement): void {
   const activePointers = new Map<number, { x: number; y: number }>();
   let drag: DragState | null = null;
   let pinch: PinchState | null = null;
   let gestureStartZoom: number | null = null;
-
-  listen(canvas, 'webglcontextlost', (event) => {
-    event.preventDefault();
-    cancelCameraAnimation();
-    showWebglFallback('lost');
-  });
-
-  listen(canvas, 'webglcontextrestored', () => {
-    hideWebglFallback();
-    repaintScene();
-    syncOfficeTheme(currentTheme() === 'dark');
-    preserveCameraOnResize();
-  });
 
   listen(canvas, 'pointerdown', (e) => {
     activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
@@ -994,8 +1027,9 @@ async function initScene(): Promise<void> {
     }
 
     app = pixiApp;
-    stage.appendChild(pixiApp.canvas);
     hideWebglFallback();
+    attachContextLossListeners(pixiApp);
+    stage.appendChild(pixiApp.canvas);
 
     const sceneWorld = new pixiMod.Container({ sortableChildren: true });
     pixiApp.stage.addChild(sceneWorld);
@@ -1017,6 +1051,7 @@ async function initScene(): Promise<void> {
     syncOfficeTheme(currentTheme() === 'dark');
     officeInstance.residents.setMode(store.settings.general.residents);
     if (states.size > 0) officeInstance.reset([...states.values()]);
+    if (store.agents.length > 0) syncOfficeAppearances(store.agents);
     if (latestCollabs.length > 0) officeInstance.setCollabs(latestCollabs);
     if (latestTeamRuns.length > 0) officeInstance.setTeamRuns(latestTeamRuns);
     if (latestUpdateState) officeInstance.setUpdate(latestUpdateState);
@@ -1047,6 +1082,7 @@ async function initScene(): Promise<void> {
 
     attachCanvasInput(pixiApp.canvas);
   } catch (err) {
+    if (disposed) return;
     console.warn('Не удалось инициализировать 2.5D-сцену:', err);
     showWebglFallback('unavailable');
   }
@@ -1058,6 +1094,18 @@ import.meta.hot?.dispose(() => {
   disposed = true;
   shortcuts.destroy();
   cancelCameraAnimation();
+  for (const teardown of [
+    () => settingsPanel.destroy(),
+    () => board.destroy?.(),
+    () => meeting.destroy?.(),
+    () => dns.destroy?.(),
+  ]) {
+    try {
+      teardown();
+    } catch {
+      // Continue disposing remaining panels.
+    }
+  }
   while (cleanups.length > 0) {
     const fn = cleanups.pop();
     try {
