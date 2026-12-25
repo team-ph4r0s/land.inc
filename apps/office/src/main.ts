@@ -446,6 +446,10 @@ const meeting = new MeetingPanel(sidebar.teamPane, (m) => sendMsg(m), (id) => {
   sidebar.show('office');
   if (selected !== id) select(id);
 });
+meeting.onOpenOrchestrationSettings = () => {
+  sidebar.openSettings('teams');
+  settingsPanel.showSection('teams');
+};
 
 const dns = new DnsPanel(sidebar.dnsPane, (m) => sendMsg(m));
 const updatePanel = new UpdatePanel(sidebar.updatesPane, (m) => sendMsg(m));

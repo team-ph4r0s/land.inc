@@ -1,4 +1,6 @@
 import {
+  DEFAULT_ADVANCED,
+  DEFAULT_ORCHESTRATION,
   EXECUTOR_IDS,
   ROLE_LABEL,
   type ArtifactKind,
@@ -16,6 +18,7 @@ import {
   type Verdict,
   type WorkflowPreset,
 } from '@land/protocol';
+import { messageHtml } from './conversations';
 import { icon, type IconName } from './icons';
 import { store } from './store';
 import { modelSelect, showModal, showToast, type ModelSelectController } from './ui-kit';
@@ -23,7 +26,9 @@ import {
   base,
   downloadBlob,
   esc,
+  formatCountdown,
   formatDateTime,
+  formatTokens,
   providerLabel,
   providerShort,
   randomId,
@@ -63,7 +68,14 @@ const TOPOLOGY_META: Record<Topology, { name: string; desc: string; icon: IconNa
   council: { name: 'Консилиум', desc: 'Несколько мнений независимо, затем общий итог.', icon: 'team' },
   manager: { name: 'Руководитель', desc: 'Ведущий этап делит задачу и принимает результат.', icon: 'shield' },
 };
-const TOPOLOGY_ORDER: readonly Topology[] = ['sequential', 'critic-loop', 'council', 'manager'];
+const TOPOLOGY_ORDER: readonly Topology[] = ['orchestrator', 'sequential', 'critic-loop', 'council', 'manager'];
+const POLICY_LABEL: Record<string, string> = {
+  safe: 'Безопасный',
+  balanced: 'Сбалансированный',
+  custom: 'Свои правила',
+};
+const RATE_LIMIT_HINT_RE = /\b429\b|rate[ _-]?limit|too many requests|quota (?:exceeded|exhausted)|лимит/i;
+const APPROVAL_PREVIEW_LIMIT = 2_000;
 
 const ARTIFACT_LABELS: Record<ArtifactKind, string> = {
   ArchitectureSpec: 'Архитектура',
@@ -100,11 +112,12 @@ const clampIterations = (v: number): number =>
 const safeReportSlug = (raw: string): string =>
   raw.replace(/[^A-Za-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 32) || 'run';
 
-function createInitialSteps(): TeamStepSpec[] {
-  return [
-    { title: 'Проектирование архитектуры', executor: 'claude', model: '', access: 'read', kind: 'worker', produces: 'ArchitectureSpec' },
-    { title: 'Реализация', executor: 'codex', model: '', access: 'write', kind: 'worker', produces: 'ImplementationDiff' },
-  ];
+function isLiveRunStatus(status: TeamRun['status']): boolean {
+  return status === 'running' || status === 'stopping' || status === 'awaiting_approval';
+}
+
+function parsePathList(raw: string): string[] {
+  return raw.split(',').map((s) => s.trim()).filter(Boolean).slice(0, 64);
 }
 
 function employeeDefaults(role: string): { kind: StepKind; produces: ArtifactKind } {
@@ -175,6 +188,7 @@ export class MeetingPanel {
   private el: HTMLElement;
   private send: (m: ClientMessage) => boolean;
   private onShowAgent: (id: string) => void;
+  onOpenOrchestrationSettings?: () => void;
 
   private subview: Subview = 'runs';
   private teamRuns: TeamRun[] = [];
@@ -183,12 +197,16 @@ export class MeetingPanel {
   private models = new Map<string, string>();
   private open = new Set<string>();
 
-  private selectedTopology: Topology = 'sequential';
+  private selectedTopology: Topology = 'orchestrator';
   private maxIterations = DEFAULT_ITERATIONS;
   private anchorText = '';
   private promptText = '';
   private currentPresetId?: string;
-  private steps: TeamStepSpec[] = createInitialSteps();
+  private steps: TeamStepSpec[] = [];
+  private quickPlanner: Executor | '' = '';
+  private quickImplementer: Executor | '' = '';
+  private quickReviewer: Executor | '' = '';
+  private approvalNotes = new Map<string, string>();
   private projects: string[] = [];
   private cwd = '';
 
@@ -210,6 +228,8 @@ export class MeetingPanel {
     this.unsubscribers.push(
       store.on('teams', () => { this.teamRuns = store.teamRuns; this.render(); }),
       store.on('agents', () => this.render()),
+      store.on('quotas', () => this.render()),
+      store.on('settings', () => this.render()),
     );
   }
 
@@ -224,7 +244,7 @@ export class MeetingPanel {
   }
 
   get running(): number {
-    const liveRuns = this.teamRuns.filter((r) => r.status === 'running' || r.status === 'stopping').length;
+    const liveRuns = this.teamRuns.filter((r) => isLiveRunStatus(r.status)).length;
     const liveCollabs = this.collabs.filter((c) => c.status === 'running' || c.status === 'stopping').length;
     return liveRuns + liveCollabs;
   }
@@ -253,7 +273,8 @@ export class MeetingPanel {
   updateTeamRun(run: TeamRun): void {
     const i = this.teamRuns.findIndex((r) => r.id === run.id);
     this.teamRuns = i >= 0 ? this.teamRuns.map((r, idx) => (idx === i ? run : r)) : [run, ...this.teamRuns];
-    if (run.status !== 'running' && run.status !== 'stopping') {
+    if (!isLiveRunStatus(run.status)) {
+      this.approvalNotes.delete(run.id);
       for (const st of run.steps) {
         if (st.taskId) { this.streamPreviews.delete(st.taskId); this.streamStatuses.delete(st.taskId); }
       }
@@ -316,7 +337,7 @@ export class MeetingPanel {
 
   private isTaskInRunningStep(taskId: string): boolean {
     return this.teamRuns.some(
-      (run) => (run.status === 'running' || run.status === 'stopping') && run.steps.some((st) => st.status === 'running' && st.taskId === taskId),
+      (run) => isLiveRunStatus(run.status) && run.steps.some((st) => st.status === 'running' && st.taskId === taskId),
     );
   }
 
@@ -394,7 +415,7 @@ export class MeetingPanel {
     const runsOn = this.subview === 'runs';
     return `<div><h2 class="employees-title">Команда</h2>
         <p class="note">Запускайте цепочки этапов и следите за результатами каждого шага.</p></div>
-      <div role="tablist" aria-label="Разделы команды">
+      <div class="meeting-tabs" role="tablist" aria-label="Разделы команды">
         <button type="button" role="tab" id="meeting-tab-runs" aria-selected="${runsOn}" aria-controls="meeting-pane-runs" tabindex="${runsOn ? 0 : -1}" data-subview="runs">Запуски${count > 0 ? ` <b>${count}</b>` : ''}</button>
         <button type="button" role="tab" id="meeting-tab-builder" aria-selected="${!runsOn}" aria-controls="meeting-pane-builder" tabindex="${!runsOn ? 0 : -1}" data-subview="builder">${icon('plus', 14)} Новый конвейер</button>
       </div>`;
@@ -437,16 +458,94 @@ export class MeetingPanel {
     return this.teamRuns.length ? `<div class="tasks">${this.teamRuns.map((r) => this.renderRunCard(r)).join('')}</div>` : '';
   }
 
+  private renderFlowStrip(steps: ReadonlyArray<{ title: string; executor: Executor; access: TeamStepSpec['access']; kind: StepKind }>, topology: Topology): string {
+    if (steps.length === 0) return '';
+    const orch = store.settings.orchestration ?? DEFAULT_ORCHESTRATION;
+    const pauseWrite = Boolean(orch.pauseBeforeWrite || topology === 'orchestrator');
+    const items: string[] = [];
+    steps.forEach((step, idx) => {
+      if (idx > 0) items.push(`<span class="flow-arrow" aria-hidden="true">${icon('chevronRight', 13)}</span>`);
+      if (pauseWrite && step.access === 'write' && idx > 0) {
+        items.push(`<span class="flow-gate" title="Пауза до вашего подтверждения перед правкой файлов">${icon('pause', 11)}<span>Подтверждение</span></span>`);
+        items.push(`<span class="flow-arrow" aria-hidden="true">${icon('chevronRight', 13)}</span>`);
+      }
+      const accessLabel = step.access === 'write' ? 'правка' : 'чтение';
+      items.push(`<div class="flow-node">
+        <span class="provider-tag ${esc(step.executor)}" data-provider="${esc(step.executor)}">${esc(providerShort(step.executor))}</span>
+        <span class="flow-node-title">${esc(step.title || `Этап ${idx + 1}`)}</span>
+        <small class="note">${esc(accessLabel)}</small>
+      </div>`);
+    });
+    return `<div class="flow-strip" aria-label="Схема этапов">${items.join('')}</div>`;
+  }
+
+  private renderStepQuotaPill(executor: Executor): string {
+    const snap = store.getProviderQuota(executor);
+    if (!snap) return '';
+    const now = Date.now();
+    if (typeof snap.cooldownUntil === 'number' && snap.cooldownUntil > now) {
+      return `<span class="badge failed step-quota-pill">${icon('pause', 11)}<span>Пауза ~${esc(formatCountdown(snap.cooldownUntil, now))}</span></span>`;
+    }
+    if (snap.status === 'near-limit') {
+      return '<span class="badge warn step-quota-pill">Близко к лимиту</span>';
+    }
+    if (snap.requestsDay > 0) {
+      const tok = snap.inputTokensDay > 0 || snap.outputTokensDay > 0
+        ? ` · ${formatTokens(snap.inputTokensDay + snap.outputTokensDay)} ток`
+        : '';
+      return `<span class="badge default step-quota-pill">Сегодня: ${snap.requestsDay}${esc(tok)}</span>`;
+    }
+    return '';
+  }
+
+  private renderApprovalGate(run: TeamRun): string {
+    const stepIdx = typeof run.awaitingApprovalStep === 'number' ? run.awaitingApprovalStep : run.steps.findIndex((s) => s.status === 'waiting');
+    const step = stepIdx >= 0 ? run.steps[stepIdx] : undefined;
+    const latestArtifact = run.artifacts.length > 0 ? run.artifacts[run.artifacts.length - 1] : undefined;
+    const draftNote = this.approvalNotes.get(run.id) ?? '';
+    let previewHtml = '';
+    if (latestArtifact) {
+      const isLong = latestArtifact.content.length > APPROVAL_PREVIEW_LIMIT;
+      const shown = isLong ? `${latestArtifact.content.slice(0, APPROVAL_PREVIEW_LIMIT)}\n…` : latestArtifact.content;
+      const key = `approval-art:${run.id}:${run.artifacts.length}`;
+      previewHtml = `<div class="approval-preview">
+        <div class="note"><strong>${esc(artifactLabel(latestArtifact.kind))}</strong> (шаг ${latestArtifact.stepIndex + 1})</div>
+        <div class="message-body">${messageHtml(shown)}</div>
+        ${isLong ? `<details data-key="${esc(key)}" ${this.open.has(key) ? 'open' : ''}><summary>Показать целиком (${latestArtifact.size} симв.)</summary><div class="message-body">${messageHtml(latestArtifact.content)}</div></details>` : ''}
+      </div>`;
+    }
+    return `<div class="approval-gate" role="region" aria-label="Требуется подтверждение перед правками">
+      <div class="approval-gate-head">
+        <strong>${icon('pause', 14)} Требуется подтверждение перед записью</strong>
+        ${step ? `<span class="badge warn">Шаг ${stepIdx + 1}: ${esc(step.title)} (${esc(providerShort(step.executor))})</span>` : ''}
+      </div>
+      <p class="note">Следующий этап изменит файлы в проекте «${esc(base(run.cwd))}». Проверьте план и подтвердите запуск.</p>
+      ${previewHtml}
+      <label class="constructor-field"><span>Замечание или уточнение (необязательно)</span>
+        <textarea rows="2" data-approval-note="${esc(run.id)}" placeholder="Например: не трогай конфиг сборки, сначала добавь тесты">${esc(draftNote)}</textarea>
+      </label>
+      <div class="task-actions">
+        <button type="button" class="btn small primary" data-act="approve-team" data-id="${esc(run.id)}">${icon('check', 13)} Одобрить и запустить правки</button>
+        <button type="button" class="btn small danger" data-act="stop-team" data-id="${esc(run.id)}">${icon('stop', 13)} Остановить</button>
+      </div>
+    </div>`;
+  }
+
   private renderRunCard(run: TeamRun): string {
-    const isLive = run.status === 'running' || run.status === 'stopping';
+    const isLive = isLiveRunStatus(run.status);
+    const awaiting = run.status === 'awaiting_approval';
     const firstIncomplete = run.steps.findIndex((x) => x.status !== 'done');
+    const hasRateLimitError = run.status === 'failed' && (
+      (run.reason ? RATE_LIMIT_HINT_RE.test(run.reason) : false) ||
+      run.steps.some((st) => st.error ? RATE_LIMIT_HINT_RE.test(st.error) : false)
+    );
     const stepsHtml = run.steps.map((st, i) => {
       const running = st.status === 'running';
       const preview = st.taskId ? this.streamPreviews.get(st.taskId) : undefined;
       const streamStatus = st.taskId ? this.streamStatuses.get(st.taskId) : undefined;
       const canResume = (run.status === 'failed' || run.status === 'stopped') && st.status !== 'done' && (run.topology !== 'sequential' || i === firstIncomplete);
       const meta = [
-        `<span class="provider-tag" data-provider="${esc(st.executor)}">${esc(providerShort(st.executor))}</span>`,
+        `<span class="provider-tag ${esc(st.executor)}" data-provider="${esc(st.executor)}">${esc(providerShort(st.executor))}</span>`,
         esc(this.modelLabel(st.executor, st.model)),
         st.effort ? `уровень ${esc(st.effort)}` : '',
         `результат: ${esc(artifactLabel(st.produces))}`,
@@ -478,9 +577,11 @@ export class MeetingPanel {
         </div>`;
       }).join('')}</div>` : '';
 
-    const actionsHtml = isLive
-      ? `<button type="button" class="btn small danger" data-act="stop-team" data-id="${esc(run.id)}">${icon('stop', 13)} Остановить</button>`
-      : `<button type="button" class="btn small export-md-btn" data-act="export-run" data-id="${esc(run.id)}">${icon('download', 13)} Скачать отчёт (.md)</button>`;
+    const actionsHtml = awaiting
+      ? ''
+      : isLive
+        ? `<button type="button" class="btn small danger" data-act="stop-team" data-id="${esc(run.id)}">${icon('stop', 13)} Остановить</button>`
+        : `<button type="button" class="btn small export-md-btn" data-act="export-run" data-id="${esc(run.id)}">${icon('download', 13)} Скачать отчёт (.md)</button>`;
 
     return `<div class="team-run-card ${esc(run.status)}" data-run-id="${esc(run.id)}">
       <div class="task-head">
@@ -490,11 +591,57 @@ export class MeetingPanel {
       </div>
       <div class="task-prompt">${esc(run.prompt)}</div>
       ${run.reason ? `<div class="note">${esc(run.reason)}</div>` : ''}
+      ${hasRateLimitError ? '<p class="note limit-error">Остановлено из-за лимита запросов (429). Дождитесь окончания паузы или нажмите «Продолжить» у шага, чтобы переключить его на другого провайдера.</p>' : ''}
       <div class="meta">${icon('folder', 13)} ${esc(base(run.cwd))} (${esc(formatDateTime(run.createdAt))})</div>
+      ${this.renderFlowStrip(run.steps, run.topology)}
+      ${awaiting ? this.renderApprovalGate(run) : ''}
       <ul class="run-stepper">${stepsHtml}</ul>
       ${artifactsHtml}
       ${run.result ? `<div class="task-result"><strong>Итог:</strong><br>${esc(run.result)}</div>` : ''}
-      <div class="task-actions">${actionsHtml}</div>
+      ${actionsHtml ? `<div class="task-actions">${actionsHtml}</div>` : ''}
+    </div>`;
+  }
+
+  private renderQuickPairCard(): string {
+    const providerOpts = (selected: Executor | '') =>
+      `<option value="" ${selected === '' ? 'selected' : ''}>Не выбран</option>` +
+      EXECUTOR_IDS.map((ex) => `<option value="${esc(ex)}" ${selected === ex ? 'selected' : ''}>${esc(providerLabel(ex))}</option>`).join('');
+    return `<div class="quick-pair-card">
+      <div class="quick-pair-head">
+        <strong>${icon('layers', 14)} Быстрая сборка связки</strong>
+        <p class="note">По умолчанию этапы пустые. Выберите роли или примените готовый шаблон выше (например, «Связка: Gemini + SWE-2.1 Max»).</p>
+      </div>
+      <div class="quick-pair-grid">
+        <label class="constructor-field"><span>Планировщик (чтение)</span>
+          <select data-quick-role="planner">${providerOpts(this.quickPlanner)}</select>
+        </label>
+        <label class="constructor-field"><span>Исполнитель правок (запись)</span>
+          <select data-quick-role="implementer">${providerOpts(this.quickImplementer)}</select>
+        </label>
+        <label class="constructor-field"><span>Проверяющий (чтение)</span>
+          <select data-quick-role="reviewer">${providerOpts(this.quickReviewer)}</select>
+        </label>
+      </div>
+      <div class="task-actions">
+        <button type="button" class="btn small primary" data-act="build-quick-pair">${icon('layers', 13)} Собрать этапы</button>
+        <button type="button" class="btn small" data-act="add-step">${icon('plus', 13)} Добавить пустой этап</button>
+      </div>
+    </div>`;
+  }
+
+  private renderPolicyStrip(): string {
+    const orch = store.settings.orchestration ?? DEFAULT_ORCHESTRATION;
+    const policyName = POLICY_LABEL[orch.policy] ?? 'Безопасный';
+    const delaySec = Math.round((orch.minStepDelayMs ?? 0) / 1000);
+    const parts = [
+      `Защита аккаунта: ${policyName}`,
+      `макс. ${orch.maxConcurrentPerProvider} на провайдера`,
+      delaySec > 0 ? `пауза ${delaySec} с` : 'без паузы',
+      orch.pauseBeforeWrite ? 'подтверждение перед записью' : 'без паузы перед записью',
+    ];
+    return `<div class="policy-strip">
+      <span class="note">${icon('shield', 13)} ${esc(parts.join(' · '))}</span>
+      <button type="button" class="link" data-act="open-orch-settings">Настроить правила</button>
     </div>`;
   }
 
@@ -558,20 +705,33 @@ export class MeetingPanel {
           <strong>Этапы (${this.steps.length})</strong>
           <button type="button" class="btn small primary" data-act="add-step">${icon('plus', 14)} Добавить этап</button>
         </div>
-        ${this.steps.map((step, idx) => this.renderStepCard(step, idx)).join('')}
+        ${this.steps.length > 0 ? this.renderFlowStrip(this.steps, this.selectedTopology) : ''}
+        ${this.steps.length > 0
+          ? this.steps.map((step, idx) => this.renderStepCard(step, idx)).join('')
+          : this.renderQuickPairCard()}
       </div>
 
-      <button type="button" class="btn primary" data-act="start-team">${icon('chevronRight', 15)} Запустить конвейер</button>
+      ${this.renderPolicyStrip()}
+      <button type="button" class="btn primary" data-act="start-team" ${this.steps.length === 0 ? 'disabled' : ''}>${icon('chevronRight', 15)} Запустить конвейер</button>
     </section>`;
   }
 
   private renderStepCard(step: TeamStepSpec, idx: number): string {
+    const advKey = `step-adv:${idx}`;
+    const timeoutSec = step.advanced?.timeoutMs ? Math.round(step.advanced.timeoutMs / 1000) : 0;
+    const retries = step.advanced?.retries ?? 0;
+    const allowedPaths = (step.advanced?.allowedPaths ?? []).join(', ');
     return `<div class="step-card" data-step-idx="${idx}">
       <div class="step-card-head">
         <span class="step-card-num">${idx + 1}</span>
         <input type="text" class="step-card-title" data-step-title="${idx}" value="${esc(step.title)}" placeholder="Название этапа" aria-label="Название этапа ${idx + 1}" />
-        <button type="button" class="btn small danger" data-act="remove-step" data-step-idx="${idx}" title="Удалить этап" aria-label="Удалить этап ${idx + 1}">${icon('trash', 13)}</button>
+        <div class="step-move-group">
+          <button type="button" class="btn small" data-act="move-step-up" data-step-idx="${idx}" ${idx === 0 ? 'disabled' : ''} title="Выше" aria-label="Поднять этап ${idx + 1}">${icon('arrowUp', 13)}</button>
+          <button type="button" class="btn small" data-act="move-step-down" data-step-idx="${idx}" ${idx === this.steps.length - 1 ? 'disabled' : ''} title="Ниже" aria-label="Опустить этап ${idx + 1}">${icon('arrowDown', 13)}</button>
+          <button type="button" class="btn small danger" data-act="remove-step" data-step-idx="${idx}" title="Удалить этап" aria-label="Удалить этап ${idx + 1}">${icon('trash', 13)}</button>
+        </div>
       </div>
+      ${this.renderStepQuotaPill(step.executor)}
       <div class="meeting-step-grid">
         <label class="constructor-field"><span>Сотрудник</span>
           <select data-step-employee="${idx}">
@@ -606,6 +766,22 @@ export class MeetingPanel {
           </select>
         </label>
       </div>
+      <details class="advanced-details" data-key="${esc(advKey)}" ${this.open.has(advKey) ? 'open' : ''}>
+        <summary>Ограничения этапа</summary>
+        <div class="advanced-body">
+          <div class="meeting-step-grid">
+            <label class="constructor-field"><span>Тайм-аут (с, 0 — по умолчанию)</span>
+              <input type="number" min="0" max="86400" value="${timeoutSec}" data-step-timeout="${idx}" />
+            </label>
+            <label class="constructor-field"><span>Повторы при сбое (0–3)</span>
+              <input type="number" min="0" max="3" value="${retries}" data-step-retries="${idx}" />
+            </label>
+          </div>
+          <label class="constructor-field"><span>Разрешённые пути (через запятую)</span>
+            <input type="text" value="${esc(allowedPaths)}" placeholder="src/, tests/" data-step-paths="${idx}" />
+          </label>
+        </div>
+      </details>
     </div>`;
   }
 
@@ -705,12 +881,72 @@ export class MeetingPanel {
     if (act === 'add-step') {
       this.steps = [...this.steps, { title: `Этап ${this.steps.length + 1}`, executor: 'codex', model: '', access: 'read', kind: 'worker', produces: 'Generic' }];
       this.render();
+    } else if (act === 'build-quick-pair') {
+      const next: TeamStepSpec[] = [];
+      if (this.quickPlanner) {
+        next.push({
+          title: 'План и архитектура',
+          executor: this.quickPlanner,
+          model: this.quickPlanner === 'devin' ? 'swe-2.1' : '',
+          access: 'read',
+          kind: 'worker',
+          produces: 'Plan',
+        });
+      }
+      if (this.quickImplementer) {
+        next.push({
+          title: this.quickImplementer === 'devin' ? 'Реализация (SWE-2.1 Max)' : 'Реализация изменений',
+          executor: this.quickImplementer,
+          model: this.quickImplementer === 'devin' ? 'swe-2.1' : '',
+          effort: this.quickImplementer === 'devin' ? 'max' : undefined,
+          access: 'write',
+          kind: 'worker',
+          produces: 'ImplementationDiff',
+        });
+      }
+      if (this.quickReviewer) {
+        next.push({
+          title: 'Проверка результата',
+          executor: this.quickReviewer,
+          model: this.quickReviewer === 'devin' ? 'swe-2.1' : '',
+          access: 'read',
+          kind: 'critic',
+          produces: 'VerificationReport',
+        });
+      }
+      if (next.length === 0) {
+        showToast('Выберите хотя бы одного провайдера для сборки этапов', 'warn');
+        return;
+      }
+      this.steps = next;
+      this.selectedTopology = 'orchestrator';
+      this.render();
+    } else if (act === 'move-step-up' || act === 'move-step-down') {
+      const idx = Number(btn.dataset.stepIdx);
+      const swapIdx = act === 'move-step-up' ? idx - 1 : idx + 1;
+      if (Number.isInteger(idx) && swapIdx >= 0 && swapIdx < this.steps.length) {
+        const copy = [...this.steps];
+        [copy[idx], copy[swapIdx]] = [copy[swapIdx], copy[idx]];
+        this.steps = copy;
+        this.render();
+      }
     } else if (act === 'remove-step') {
       const idx = Number(btn.dataset.stepIdx);
       if (Number.isInteger(idx) && idx >= 0 && idx < this.steps.length) {
         this.steps = this.steps.filter((_, i) => i !== idx);
         this.render();
       }
+    } else if (act === 'open-orch-settings') {
+      this.onOpenOrchestrationSettings?.();
+    } else if (act === 'approve-team' && btn.dataset.id) {
+      const runId = btn.dataset.id;
+      const note = (this.approvalNotes.get(runId) ?? '').trim() || undefined;
+      this.sendWithAck(
+        { type: 'team.approve', id: runId, note, requestId: randomId('approve') },
+        'Правки одобрены, этап запущен',
+        'Не удалось одобрить этап',
+        () => { this.approvalNotes.delete(runId); },
+      );
     } else if (act === 'pick-folder') this.openFolderPicker();
     else if (act === 'save-preset') this.promptSavePreset();
     else if (act === 'delete-preset') this.promptDeletePreset();
@@ -739,16 +975,48 @@ export class MeetingPanel {
     if (target.matches('[data-team-prompt]')) this.promptText = target.value;
     else if (target.matches('[data-anchor]')) this.anchorText = target.value;
     else if (target.matches('[data-max-iter]')) this.maxIterations = clampIterations(Number(target.value));
-    else if (target.matches('[data-step-title]')) {
+    else if (target.matches('[data-approval-note]')) {
+      const runId = target.dataset.approvalNote;
+      if (runId) this.approvalNotes.set(runId, target.value);
+    } else if (target.matches('[data-step-title]')) {
       const idx = Number(target.dataset.stepTitle);
       if (this.steps[idx]) this.steps = this.steps.map((s, i) => (i === idx ? { ...s, title: target.value } : s));
+    } else if (target.matches('[data-step-timeout]')) {
+      const idx = Number(target.dataset.stepTimeout);
+      const sec = Math.max(0, Math.min(86_400, Math.round(Number(target.value) || 0)));
+      if (this.steps[idx]) {
+        const baseAdv = this.steps[idx].advanced ? structuredClone(this.steps[idx].advanced!) : structuredClone(DEFAULT_ADVANCED);
+        baseAdv.timeoutMs = sec > 0 ? sec * 1_000 : null;
+        this.steps = this.steps.map((s, i) => (i === idx ? { ...s, advanced: baseAdv } : s));
+      }
+    } else if (target.matches('[data-step-retries]')) {
+      const idx = Number(target.dataset.stepRetries);
+      const retries = Math.max(0, Math.min(3, Math.round(Number(target.value) || 0))) as 0 | 1 | 2 | 3;
+      if (this.steps[idx]) {
+        const baseAdv = this.steps[idx].advanced ? structuredClone(this.steps[idx].advanced!) : structuredClone(DEFAULT_ADVANCED);
+        baseAdv.retries = retries;
+        this.steps = this.steps.map((s, i) => (i === idx ? { ...s, advanced: baseAdv } : s));
+      }
+    } else if (target.matches('[data-step-paths]')) {
+      const idx = Number(target.dataset.stepPaths);
+      if (this.steps[idx]) {
+        const baseAdv = this.steps[idx].advanced ? structuredClone(this.steps[idx].advanced!) : structuredClone(DEFAULT_ADVANCED);
+        baseAdv.allowedPaths = parsePathList(target.value);
+        this.steps = this.steps.map((s, i) => (i === idx ? { ...s, advanced: baseAdv } : s));
+      }
     }
   }
 
   private handleChange(e: Event): void {
     const target = e.target;
     if (!(target instanceof HTMLSelectElement)) return;
-    if (target.matches('[data-preset-select]')) {
+    if (target.matches('[data-quick-role]')) {
+      const role = target.dataset.quickRole;
+      const val = target.value === '' ? '' : EXECUTOR_IDS.includes(target.value as Executor) ? (target.value as Executor) : '';
+      if (role === 'planner') this.quickPlanner = val;
+      else if (role === 'implementer') this.quickImplementer = val;
+      else if (role === 'reviewer') this.quickReviewer = val;
+    } else if (target.matches('[data-preset-select]')) {
       const preset = store.teamPresets.find((p) => p.id === target.value);
       this.currentPresetId = target.value || undefined;
       if (preset) {

@@ -5,6 +5,7 @@
 // Subject to GPLv3 Section 7(b) Additional Terms (see LICENSE and NOTICE).
 
 import {
+  DEFAULT_ORCHESTRATION,
   EXECUTOR_IDS,
   type BackupFile,
   type ClientMessage,
@@ -14,8 +15,11 @@ import {
   type LandSettings,
   type McpId,
   type McpStatus,
+  type OrchestrationPolicyPreset,
+  type ProviderAuthMode,
   type ProviderAuthState,
   type ProviderInfo,
+  type RateLimitWindow,
 } from '@land/protocol';
 import { icon } from './icons';
 import { store } from './store';
@@ -37,7 +41,10 @@ import {
   detectOs,
   downloadBlob,
   formatBytes,
+  formatCountdown,
+  formatTokens,
   providerLabel,
+  providerShort,
   randomId,
   safeHref,
 } from './utils';
@@ -99,7 +106,7 @@ const SECTION_LABELS: Record<SettingsSection, string> = {
   general: 'Общие и интерфейс',
   providers: 'Провайдеры и Сканер',
   mcp: 'Инструменты MCP',
-  teams: 'Команды',
+  teams: 'Команды и оркестрация',
   security: 'Безопасность и диагностика',
   dns: 'Сеть и DNS',
   about: 'О проекте',
@@ -217,6 +224,81 @@ function currentAppVersion(): string {
   return '2.0.0';
 }
 
+const AUTH_MODE_LABEL: Record<ProviderAuthMode, string> = {
+  'subscription-cli': 'Подписка (CLI)',
+  'api-key': 'API-ключ',
+  local: 'Локально',
+  unknown: 'Не проверено',
+};
+
+const POLICY_PRESET_VALUES: Readonly<Record<'safe' | 'balanced', {
+  maxConcurrentPerProvider: number;
+  minStepDelayMs: number;
+  stopOnRateLimit: boolean;
+  pauseBeforeWrite: boolean;
+  maxStepsPerRun: number;
+  defaultCooldownSec: number;
+}>> = {
+  safe: {
+    maxConcurrentPerProvider: 1,
+    minStepDelayMs: 3_000,
+    stopOnRateLimit: true,
+    pauseBeforeWrite: true,
+    maxStepsPerRun: 8,
+    defaultCooldownSec: 60,
+  },
+  balanced: {
+    maxConcurrentPerProvider: 2,
+    minStepDelayMs: 1_500,
+    stopOnRateLimit: true,
+    pauseBeforeWrite: false,
+    maxStepsPerRun: 10,
+    defaultCooldownSec: 45,
+  },
+};
+
+const COMPLIANCE_RULES: readonly string[] = [
+  'Запускаются только официальные локальные CLI (или локальный Ollama HTTP) — без извлечения и проксирования OAuth-токенов.',
+  'По умолчанию выполняется не более 1 активной задачи на каждого провайдера с паузой между шагами конвейера.',
+  'При ответе 429 или исчерпании квоты автоповтор сразу останавливается, включается период охлаждения провайдера.',
+  'Перед этапом с правом записи файлов в кросс-ИИ конвейере ставится пауза до вашего явного подтверждения.',
+];
+
+function pctBucket(raw: number): number {
+  const clamped = Math.min(100, Math.max(0, raw));
+  return Math.round(clamped / 5) * 5;
+}
+
+function windowPercent(w: RateLimitWindow): number | undefined {
+  if (typeof w.usedPercent === 'number' && Number.isFinite(w.usedPercent)) {
+    return Math.min(100, Math.max(0, Math.round(w.usedPercent)));
+  }
+  if (typeof w.used === 'number' && typeof w.limit === 'number' && Number.isFinite(w.used) && Number.isFinite(w.limit) && w.limit > 0) {
+    return Math.min(100, Math.max(0, Math.round((w.used / w.limit) * 100)));
+  }
+  return undefined;
+}
+
+function renderQuotaWindow(w: RateLimitWindow, now: number): string {
+  const pct = windowPercent(w);
+  const resetText = w.resetsAt && w.resetsAt > now ? ` · сброс через ${formatCountdown(w.resetsAt, now)}` : '';
+  const valueText = pct !== undefined
+    ? `${pct}%`
+    : typeof w.used === 'number' && typeof w.limit === 'number' && w.limit > 0
+      ? `${w.used} / ${w.limit}`
+      : typeof w.used === 'number'
+        ? String(w.used)
+        : '';
+  const bar = pct !== undefined
+    ? `<div class="limit-bar" role="progressbar" aria-label="${esc(w.label)}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}" data-pct="${pctBucket(pct)}"><span></span></div>`
+    : '';
+  const tone = pct !== undefined && pct >= 95 ? 'is-bad' : pct !== undefined && pct >= 80 ? 'is-warn' : '';
+  return `<div class="limit-window ${tone}">
+    <div class="limit-window-head"><span>${esc(w.label)}</span><span class="limit-window-val">${esc(valueText)}${esc(resetText)}</span></div>
+    ${bar}
+  </div>`;
+}
+
 function authBadge(auth?: ProviderAuthState): { cls: string; text: string } {
   if (auth === 'authenticated') return { cls: 'badge done', text: 'Авторизован' };
   if (auth === 'unauthenticated') return { cls: 'badge warn', text: 'Требуется вход' };
@@ -248,6 +330,33 @@ function mergeSettingsSnapshot(current: LandSettings, patch: DeepPartial<LandSet
   }
   if (patch.teams) Object.assign(next.teams, patch.teams);
   if (patch.security) Object.assign(next.security, patch.security);
+  if (patch.orchestration) {
+    const curOrch = next.orchestration ?? structuredClone(DEFAULT_ORCHESTRATION);
+    const nextOrch = { ...curOrch, softBudgets: { ...(curOrch.softBudgets ?? {}) } };
+    const { softBudgets, ...scalarPatch } = patch.orchestration;
+    Object.assign(nextOrch, scalarPatch);
+    if (softBudgets) {
+      for (const [key, entry] of Object.entries(softBudgets)) {
+        if (!entry || !EXECUTOR_IDS.includes(key as Executor)) continue;
+        const ex = key as Executor;
+        const merged = { ...(nextOrch.softBudgets[ex] ?? {}) };
+        if (entry.hourlyRequests !== undefined) {
+          if (entry.hourlyRequests > 0) merged.hourlyRequests = entry.hourlyRequests;
+          else delete merged.hourlyRequests;
+        }
+        if (entry.dailyRequests !== undefined) {
+          if (entry.dailyRequests > 0) merged.dailyRequests = entry.dailyRequests;
+          else delete merged.dailyRequests;
+        }
+        if (merged.hourlyRequests !== undefined || merged.dailyRequests !== undefined) {
+          nextOrch.softBudgets[ex] = merged;
+        } else {
+          delete nextOrch.softBudgets[ex];
+        }
+      }
+    }
+    next.orchestration = nextOrch;
+  }
   return next;
 }
 
@@ -300,6 +409,26 @@ function validateNumericSetting(path: string, raw: number): { ok: true; value: n
     }
     return { ok: true, value: clamped };
   }
+  if (path === 'orchestration.maxConcurrentPerProvider') {
+    const clamped = Math.round(raw);
+    if (clamped < 1 || clamped > 8) return { ok: false, error: 'Максимум на провайдера должен быть от 1 до 8' };
+    return { ok: true, value: clamped };
+  }
+  if (path === 'orchestration.minStepDelaySec') {
+    const clamped = Math.round(raw);
+    if (clamped < 0 || clamped > 30) return { ok: false, error: 'Пауза между шагами должна быть от 0 до 30 с' };
+    return { ok: true, value: clamped };
+  }
+  if (path === 'orchestration.maxStepsPerRun') {
+    const clamped = Math.round(raw);
+    if (clamped < 2 || clamped > 12) return { ok: false, error: 'Лимит этапов за запуск должен быть от 2 до 12' };
+    return { ok: true, value: clamped };
+  }
+  if (path === 'orchestration.defaultCooldownSec') {
+    const clamped = Math.round(raw);
+    if (clamped < 15 || clamped > 3_600) return { ok: false, error: 'Охлаждение должно быть от 15 до 3600 с' };
+    return { ok: true, value: clamped };
+  }
   return { ok: true, value: raw };
 }
 
@@ -342,6 +471,24 @@ function revertSettingsPatch(current: LandSettings, previous: LandSettings, patc
     for (const key of Object.keys(patch.security) as Array<keyof LandSettings['security']>) {
       (next.security as Record<string, unknown>)[key] = previous.security[key];
     }
+  }
+  if (patch.orchestration) {
+    const prevOrch = previous.orchestration ?? DEFAULT_ORCHESTRATION;
+    const nextOrch = { ...(next.orchestration ?? DEFAULT_ORCHESTRATION), softBudgets: { ...((next.orchestration ?? DEFAULT_ORCHESTRATION).softBudgets ?? {}) } };
+    for (const key of Object.keys(patch.orchestration) as Array<keyof LandSettings['orchestration']>) {
+      if (key === 'softBudgets' && patch.orchestration.softBudgets) {
+        for (const exKey of Object.keys(patch.orchestration.softBudgets)) {
+          if (!EXECUTOR_IDS.includes(exKey as Executor)) continue;
+          const ex = exKey as Executor;
+          const prevEntry = prevOrch.softBudgets?.[ex];
+          if (prevEntry) nextOrch.softBudgets[ex] = { ...prevEntry };
+          else delete nextOrch.softBudgets[ex];
+        }
+      } else {
+        (nextOrch as Record<string, unknown>)[key] = prevOrch[key];
+      }
+    }
+    next.orchestration = nextOrch;
   }
   return next;
 }
@@ -475,6 +622,9 @@ export class SettingsPanel {
       }),
       store.on('mcp', () => {
         this.markDirtyAndRefresh(['mcp']);
+      }),
+      store.on('quotas', () => {
+        this.markDirtyAndRefresh(['providers', 'teams']);
       }),
     );
   }
@@ -890,6 +1040,19 @@ export class SettingsPanel {
       const statusCls = info?.available ? 'badge done' : 'badge failed';
       const statusText = info?.available ? 'Доступен' : 'Не найден';
       const auth = authBadge(info?.auth);
+      const quota = store.getProviderQuota(ex);
+      const authModeLabel = AUTH_MODE_LABEL[info?.authMode ?? quota?.authMode ?? 'unknown'] ?? AUTH_MODE_LABEL.unknown;
+      const now = Date.now();
+      const cooling = typeof quota?.cooldownUntil === 'number' && quota.cooldownUntil > now;
+      const quotaWindowsHtml = (quota?.windows ?? []).map((w) => renderQuotaWindow(w, now)).join('');
+      const quotaSummaryHtml = quota
+        ? `<div class="provider-quota-block">
+            ${cooling ? `<div class="note limit-error">${icon('pause', 12)} На паузе из-за лимита: осталось ~${esc(formatCountdown(quota.cooldownUntil!, now))}</div>` : ''}
+            ${quotaWindowsHtml}
+            <div class="note">За сутки: ${quota.requestsDay} запр.${quota.inputTokensDay > 0 || quota.outputTokensDay > 0 ? ` · ${formatTokens(quota.inputTokensDay)} → ${formatTokens(quota.outputTokensDay)} ток` : ''}</div>
+            ${quota.models.length > 0 ? `<details class="limit-models"><summary>По моделям (${quota.models.length})</summary><div class="limit-models-list">${quota.models.map((m) => `<div class="limit-model-row"><div class="limit-model-head"><code>${esc(m.model)}</code></div><div class="note">${m.requestsDay} за сут. · ${formatTokens(m.inputTokens)} → ${formatTokens(m.outputTokens)} ток</div>${m.lastError ? `<div class="note limit-error">${esc(m.lastError)}</div>` : ''}</div>`).join('')}</div></details>` : ''}
+          </div>`
+        : '';
       const caps = (info?.capabilities ?? []).filter(Boolean);
       const candidates = scan?.candidates.filter((c) => c.executor === ex) ?? [];
       const wasApplied = Boolean(scan?.applied.includes(ex));
@@ -949,12 +1112,14 @@ export class SettingsPanel {
               <strong>${esc(name)}</strong>
               <span class="${statusCls}">${statusText}</span>
               <span class="${auth.cls}">${auth.text}</span>
+              <span class="badge default">${esc(authModeLabel)}</span>
             </div>
             ${info?.version ? `<span class="badge default">v${esc(info.version)}</span>` : ''}
           </div>
           ${info?.authDetail ? `<div class="note">${esc(info.authDetail)}</div>` : ''}
           ${info?.note ? `<div class="note">${esc(info.note)}</div>` : ''}
           ${info?.path ? `<div class="note">Найденный путь: <code class="provider-scan-path">${esc(info.path)}</code></div>` : ''}
+          ${quotaSummaryHtml}
           ${capsHtml}
           <div class="note">Установка: ${esc(meta.installHint[os])}</div>
           ${endpointHtml}
@@ -966,7 +1131,7 @@ export class SettingsPanel {
     return `
       <div class="settings-section">
         <div class="settings-row">
-          <div class="note">Сканер проверяет все пять провайдеров (${EXECUTOR_IDS.map((id) => esc(providerLabel(id))).join(', ')}) и подставляет рабочий путь при необходимости.</div>
+          <div class="note">Сканер проверяет все ${EXECUTOR_IDS.length} провайдеров (${EXECUTOR_IDS.map((id) => esc(providerLabel(id))).join(', ')}) и подставляет рабочий путь при необходимости.</div>
           <button type="button" class="btn small primary" data-act="providers-scan" ${store.scanning ? 'disabled' : ''}>
             ${icon(store.scanning ? 'refresh' : 'search', 14)}
             <span>${store.scanning ? 'Сканирование…' : 'Сканировать'}</span>
@@ -1038,6 +1203,22 @@ export class SettingsPanel {
   }
 
   private renderTeams(s: LandSettings): string {
+    const orch = s.orchestration ?? DEFAULT_ORCHESTRATION;
+    const policy: OrchestrationPolicyPreset = orch.policy === 'balanced' || orch.policy === 'custom' ? orch.policy : 'safe';
+    const isCustom = policy === 'custom';
+    const effective = isCustom ? orch : POLICY_PRESET_VALUES[policy];
+    const delaySec = Math.round((effective.minStepDelayMs ?? 0) / 1000);
+    const budgetRows = EXECUTOR_IDS.map((ex) => {
+      const b = orch.softBudgets?.[ex];
+      const quota = store.getProviderQuota(ex);
+      const usageNote = quota ? `${quota.requestsHour}/ч · ${quota.requestsDay}/сут.` : '0/ч · 0/сут.';
+      return `<tr>
+        <td><span class="provider-tag ${esc(ex)}" data-provider="${esc(ex)}">${esc(providerShort(ex))}</span></td>
+        <td><input type="number" min="0" max="10000" placeholder="—" aria-label="Лимит в час для ${esc(providerLabel(ex))}" data-budget-executor="${esc(ex)}" data-budget-field="hourlyRequests" value="${b?.hourlyRequests ? esc(String(b.hourlyRequests)) : ''}" /></td>
+        <td><input type="number" min="0" max="100000" placeholder="—" aria-label="Лимит в сутки для ${esc(providerLabel(ex))}" data-budget-executor="${esc(ex)}" data-budget-field="dailyRequests" value="${b?.dailyRequests ? esc(String(b.dailyRequests)) : ''}" /></td>
+        <td class="note">${esc(usageNote)}</td>
+      </tr>`;
+    }).join('');
     return `
       <div class="settings-section">
         <div class="settings-row">
@@ -1070,6 +1251,89 @@ export class SettingsPanel {
             <small>От 200 000 до 2 000 000 символов в памяти</small>
           </div>
           <input id="setting-capture-limit" type="number" min="200000" max="2000000" step="50000" value="${safeIntAttr(s.teams.captureLimitChars, 400_000, 200_000, 2_000_000)}" data-setting="teams.captureLimitChars" />
+        </div>
+
+        <div class="doctor-item">
+          <div class="doctor-head">
+            <strong>${icon('shield', 14)} Кросс-ИИ оркестрация и защита аккаунта</strong>
+          </div>
+          <ul class="compliance-list">
+            ${COMPLIANCE_RULES.map((rule) => `<li>${esc(rule)}</li>`).join('')}
+          </ul>
+        </div>
+
+        <div class="settings-row">
+          <div>
+            <label for="setting-orch-policy">Профиль безопасности</label>
+            <small>${isCustom ? 'Ручная настройка всех ограничений' : 'Выберите «Свои правила», чтобы менять значения вручную'}</small>
+          </div>
+          <select id="setting-orch-policy" data-setting="orchestration.policy">
+            <option value="safe" ${policy === 'safe' ? 'selected' : ''}>Безопасный (по умолчанию)</option>
+            <option value="balanced" ${policy === 'balanced' ? 'selected' : ''}>Сбалансированный</option>
+            <option value="custom" ${policy === 'custom' ? 'selected' : ''}>Свои правила</option>
+          </select>
+        </div>
+
+        <div class="settings-row">
+          <div>
+            <label for="setting-orch-concurrent">Максимум задач на провайдера (1–8)</label>
+            <small>Ограничение одновременных запросов к одному CLI</small>
+          </div>
+          <input id="setting-orch-concurrent" type="number" min="1" max="8" value="${safeIntAttr(effective.maxConcurrentPerProvider, 1, 1, 8)}" data-setting="orchestration.maxConcurrentPerProvider" ${isCustom ? '' : 'disabled'} />
+        </div>
+
+        <div class="settings-row">
+          <div>
+            <label for="setting-orch-delay">Пауза между шагами (с, 0–30)</label>
+            <small>К базовой задержке добавляется разброс ±15%</small>
+          </div>
+          <input id="setting-orch-delay" type="number" min="0" max="30" value="${safeIntAttr(delaySec, 3, 0, 30)}" data-setting="orchestration.minStepDelaySec" ${isCustom ? '' : 'disabled'} />
+        </div>
+
+        <div class="settings-row">
+          <div>
+            <label for="setting-orch-stop-429">Стоп при ответе 429 / лимите</label>
+            <small>Отключает автоповтор и включает охлаждение провайдера</small>
+          </div>
+          <input id="setting-orch-stop-429" type="checkbox" data-setting="orchestration.stopOnRateLimit" ${effective.stopOnRateLimit ? 'checked' : ''} ${isCustom ? '' : 'disabled'} />
+        </div>
+
+        <div class="settings-row">
+          <div>
+            <label for="setting-orch-pause-write">Подтверждение перед записью файлов</label>
+            <small>Ставит конвейер на паузу перед этапом с правом правки</small>
+          </div>
+          <input id="setting-orch-pause-write" type="checkbox" data-setting="orchestration.pauseBeforeWrite" ${effective.pauseBeforeWrite ? 'checked' : ''} ${isCustom ? '' : 'disabled'} />
+        </div>
+
+        <div class="settings-row">
+          <div>
+            <label for="setting-orch-max-steps">Максимум этапов за запуск (2–12)</label>
+            <small>Защита от бесконечных цепочек между моделями</small>
+          </div>
+          <input id="setting-orch-max-steps" type="number" min="2" max="12" value="${safeIntAttr(effective.maxStepsPerRun, 8, 2, 12)}" data-setting="orchestration.maxStepsPerRun" ${isCustom ? '' : 'disabled'} />
+        </div>
+
+        <div class="settings-row">
+          <div>
+            <label for="setting-orch-cooldown">Охлаждение по умолчанию (с, 15–3600)</label>
+            <small>Если CLI не прислал Retry-After при ошибке 429</small>
+          </div>
+          <input id="setting-orch-cooldown" type="number" min="15" max="3600" value="${safeIntAttr(effective.defaultCooldownSec, 60, 15, 3600)}" data-setting="orchestration.defaultCooldownSec" ${isCustom ? '' : 'disabled'} />
+        </div>
+
+        <div class="doctor-item">
+          <div class="doctor-head">
+            <strong>Мягкие бюджеты запросов</strong>
+            <button type="button" class="btn small" data-act="quotas-reset">${icon('retry', 13)} Сбросить локальные счётчики</button>
+          </div>
+          <p class="note">Оставьте поле пустым, чтобы не показывать предупреждение для этого провайдера.</p>
+          <div class="md-table-wrap">
+            <table class="budget-table">
+              <thead><tr><th>Провайдер</th><th>Лимит / час</th><th>Лимит / сутки</th><th>Факт</th></tr></thead>
+              <tbody>${budgetRows}</tbody>
+            </table>
+          </div>
         </div>
       </div>
     `;
@@ -1394,6 +1658,27 @@ export class SettingsPanel {
       return;
     }
 
+    if (target.dataset.budgetExecutor && target.dataset.budgetField && target instanceof HTMLInputElement) {
+      const ex = target.dataset.budgetExecutor as Executor;
+      const field = target.dataset.budgetField;
+      if (!EXECUTOR_IDS.includes(ex) || (field !== 'hourlyRequests' && field !== 'dailyRequests')) return;
+      const raw = target.value.trim();
+      const max = field === 'hourlyRequests' ? 10_000 : 100_000;
+      const parsed = raw === '' ? 0 : Math.round(Number(raw));
+      if (!Number.isFinite(parsed) || parsed < 0 || parsed > max) {
+        target.setAttribute('aria-invalid', 'true');
+        showToast(`Укажите число от 0 до ${max}`, 'bad');
+        return;
+      }
+      target.removeAttribute('aria-invalid');
+      target.value = parsed > 0 ? String(parsed) : '';
+      void this.update(
+        { orchestration: { softBudgets: { [ex]: { [field]: parsed } } } },
+        parsed > 0 ? `Мягкий бюджет для ${providerLabel(ex)} сохранён` : `Мягкий бюджет для ${providerLabel(ex)} сброшен`,
+      );
+      return;
+    }
+
     if (target.dataset.mcpToggle && target instanceof HTMLInputElement) {
       const id = target.dataset.mcpToggle as McpId;
       const meta = mcpMeta(id);
@@ -1490,6 +1775,12 @@ export class SettingsPanel {
       case 'replay-onboarding':
         this.replayOnboarding();
         return;
+      case 'quotas-reset':
+        void this.sendWithAck(
+          (requestId) => ({ type: 'quotas.reset', requestId }),
+          { okMsg: 'Локальные счётчики сброшены', failMsg: 'Не удалось сбросить счётчики' },
+        );
+        return;
     }
   }
 
@@ -1547,6 +1838,10 @@ export class SettingsPanel {
     if (parts.length !== 2) return;
     const section = parts[0] as keyof LandSettings;
     const field = parts[1];
+    if (section === 'orchestration' && field === 'minStepDelaySec') {
+      await this.update({ orchestration: { minStepDelayMs: Number(val) * 1_000 } });
+      return;
+    }
     await this.update({ [section]: { [field]: val } } as DeepPartial<LandSettings>);
   }
 
