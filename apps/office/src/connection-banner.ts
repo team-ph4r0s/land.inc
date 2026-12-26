@@ -185,7 +185,7 @@ function describeState(snapshot: ConnectionSnapshot): BannerDescriptor | null {
 function renderBannerHtml(descriptor: BannerDescriptor): string {
   const disabledAttr = descriptor.disabled ? ' disabled' : '';
   return [
-    `<span style="display:inline-flex;align-items:center;gap:0.5rem;min-width:0;overflow-wrap:anywhere;">`,
+    `<span class="connection-banner-content">`,
     icon(descriptor.icon, 14),
     `<span>${esc(descriptor.text)}</span>`,
     `</span>`,

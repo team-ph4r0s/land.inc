@@ -213,9 +213,9 @@ function parseTableDelimiter(line: string): TableAlign[] | null {
 }
 
 function alignAttr(align: TableAlign): string {
-  if (align === 'center') return ' style="text-align:center"';
-  if (align === 'right') return ' style="text-align:right"';
-  if (align === 'left') return ' style="text-align:left"';
+  if (align === 'center') return ' class="md-align-center"';
+  if (align === 'right') return ' class="md-align-right"';
+  if (align === 'left') return ' class="md-align-left"';
   return '';
 }
 

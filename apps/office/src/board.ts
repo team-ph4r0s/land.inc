@@ -28,6 +28,7 @@ import {
   formatBytes,
   formatDuration,
   formatTokens,
+  osShortcutHint,
   PROVIDER_META,
   providerLabel,
   providerShort,
@@ -1147,7 +1148,7 @@ export class TaskBoardPanel {
     const seg = (value: Access, label: string) =>
       `<button type="button" data-act="reply-access" data-value="${value}" aria-pressed="${r.access === value ? 'true' : 'false'}" ${r.pending ? 'disabled' : ''} class="${r.access === value ? 'on' : ''}">${label}</button>`;
     return `<div class="reply">
-      <textarea rows="3" aria-label="Ответ или уточнение задачи" placeholder="Ответ агенту (он продолжит разговор и помнит задачу). Ctrl+Enter для отправки" ${r.pending ? 'disabled' : ''}>${esc(r.draft)}</textarea>
+      <textarea rows="3" aria-label="Ответ или уточнение задачи" placeholder="Ответ агенту (он продолжит разговор и помнит задачу). ${esc(osShortcutHint('Enter'))} для отправки" ${r.pending ? 'disabled' : ''}>${esc(r.draft)}</textarea>
       <div class="seg" role="group" aria-label="Режим доступа для ответа">${seg('read', 'Только чтение')}${seg('write', 'Может править')}</div>
       ${r.error ? `<p class="error" role="alert">${esc(r.error)}</p>` : ''}
       <div class="task-actions"><button type="button" data-act="reply-send" ${r.pending ? 'disabled' : ''}>${
@@ -1444,10 +1445,10 @@ export class TaskBoardPanel {
 
     this.supportNotice.hidden = false;
     this.supportNotice.innerHTML = `
-      <div style="display:flex;flex-direction:column;gap:0.25rem;min-width:0;">
+      <div class="support-notice-body">
         <span>${icon('heart', 14)} ${supportBody}</span>
         <div>
-          <button type="button" class="link" data-act="dismiss-support-forever" style="font-size:0.75rem;color:var(--muted);">Не показывать снова</button>
+          <button type="button" class="link support-dismiss-forever" data-act="dismiss-support-forever">Не показывать снова</button>
         </div>
       </div>
       <button type="button" class="support-dismiss" data-act="dismiss-support" aria-label="Скрыть уведомление">${icon('close', 14)}</button>
@@ -1600,7 +1601,7 @@ export class TaskBoardPanel {
     composer.innerHTML = canReply
       ? `<div class="reply-context">Ответ ${esc(providerShort(target.executor))}${
           target.id !== last.id ? ' на выбранный ход' : ''
-        } (Ctrl+Enter)</div>${this.replyForm(target)}`
+        } (${esc(osShortcutHint('Enter'))})</div>${this.replyForm(target)}`
       : `<p class="note">${
           active
             ? 'Ответить можно после завершения текущего хода.'

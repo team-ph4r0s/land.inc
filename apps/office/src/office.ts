@@ -14,7 +14,7 @@ const PARCEL_LABEL_COLOR = { light: 0x244a35, dark: 0x9be2be };
 const MEETING_MS = 20_000;
 
 interface Themeable {
-  setTheme?: (dark: boolean) => void;
+  setTheme?: (dark: boolean, force?: boolean) => void;
 }
 
 interface ScreenState {
@@ -50,17 +50,34 @@ function drawCurvedArc(
   const mid: Point2D = { x: (from.x + to.x) * 0.5, y: (from.y + to.y) * 0.5 - lift };
   const clamped = Math.min(1, Math.max(0, progress));
 
-  // Subtle dashed base curve
+  // Subtle dashed base curve batched into two stroke calls (reached vs unreached)
   const segments = Math.max(8, Math.floor(dist / 14));
+  let hasReached = false;
   for (let i = 0; i < segments; i++) {
     const u0 = i / segments;
+    if (u0 > clamped) continue;
     const u1 = Math.min(1, (i + 0.55) / segments);
     const p0 = bezierPoint(from, mid, to, u0);
     const p1 = bezierPoint(from, mid, to, u1);
-    const reached = u0 <= clamped;
-    g.moveTo(p0.x, p0.y)
-      .lineTo(p1.x, p1.y)
-      .stroke({ width: reached ? 2.2 : 1.6, color, alpha: reached ? 0.78 : 0.28 });
+    g.moveTo(p0.x, p0.y).lineTo(p1.x, p1.y);
+    hasReached = true;
+  }
+  if (hasReached) {
+    g.stroke({ width: 2.2, color, alpha: 0.78 });
+  }
+
+  let hasUnreached = false;
+  for (let i = 0; i < segments; i++) {
+    const u0 = i / segments;
+    if (u0 <= clamped) continue;
+    const u1 = Math.min(1, (i + 0.55) / segments);
+    const p0 = bezierPoint(from, mid, to, u0);
+    const p1 = bezierPoint(from, mid, to, u1);
+    g.moveTo(p0.x, p0.y).lineTo(p1.x, p1.y);
+    hasUnreached = true;
+  }
+  if (hasUnreached) {
+    g.stroke({ width: 1.6, color, alpha: 0.28 });
   }
 
   // Progress pulse indicator dot along the arc
@@ -175,17 +192,35 @@ export class Office {
   }
 
   /** Switch light/dark theme across scene, campus, residents, and all active agents. */
-  setTheme(dark: boolean): void {
+  setTheme(dark: boolean, force = false): void {
     if (this.destroyed) return;
     this.dark = dark;
-    (this.scene as Themeable).setTheme?.(dark);
-    this.campus?.setTheme?.(dark);
-    this.residents.setTheme(dark);
-    for (const a of this.agents.values()) (a as Themeable).setTheme?.(dark);
+    (this.scene as Themeable).setTheme?.(dark, force);
+    this.campus?.setTheme?.(dark, force);
+    this.residents.setTheme(dark, force);
+    for (const a of this.agents.values()) (a as Themeable).setTheme?.(dark, force);
     const label = this.parcel.getChildByLabel('version');
     if (label instanceof Text) label.style.fill = dark ? PARCEL_LABEL_COLOR.dark : PARCEL_LABEL_COLOR.light;
     this.linksDirty = true;
     this.paint(false);
+  }
+
+  /** Invalidate cached render keys and force a full repaint (e.g. after WebGL context restore). */
+  forceRedraw(): void {
+    if (this.destroyed) return;
+    this.fireKeys.clear();
+    this.screenCache.clear();
+    this.rackAlphaCache = [];
+    this.handoffsKey = '';
+    this.linksDirty = true;
+    this.platesDirty = true;
+    this.setTheme(this.dark, true);
+    const activePositions: Tile[] = [];
+    for (const a of this.agents.values()) {
+      if (!a.leaving) activePositions.push(a.pos);
+    }
+    this.residents.update(0, activePositions);
+    this.paintHandoffs(0, this.reducedMotion.matches);
   }
 
   setUpdate(state: UpdateState): void {
@@ -547,7 +582,10 @@ export class Office {
   private drop(a: AgentSprite): void {
     this.release(a);
     this.disposeAgent(a);
-    if (this.agents.get(a.state.id) === a) this.agents.delete(a.state.id);
+    if (this.agents.get(a.state.id) === a) {
+      this.agents.delete(a.state.id);
+      this.extinguished.delete(a.state.id);
+    }
   }
 
   private deskOf(a: AgentSprite): Desk | undefined {

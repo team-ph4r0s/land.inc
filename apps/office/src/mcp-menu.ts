@@ -20,6 +20,8 @@ const DEFAULT_MAX_CHARS = 400_000;
 const APPROX_CHARS_PER_TOKEN = 4;
 const INSTALL_TIMEOUT_MS = 60_000;
 const POPOVER_TITLE = 'Инструменты и контекст';
+const POPOVER_OPEN_EVENT = 'land:popover-open';
+const FOCUSABLE_SELECTOR = 'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])';
 
 const VALID_STATES = new Set<McpStatus['state']>(['active', 'missing', 'installing', 'failed']);
 
@@ -153,11 +155,17 @@ export class McpMenuComponent {
   };
 
   private readonly onDocKeyDown = (event: KeyboardEvent): void => {
-    if (!this.isOpen || event.isComposing || event.key !== 'Escape') return;
+    if (!this.isOpen || event.defaultPrevented || event.isComposing || event.key !== 'Escape') return;
     if (document.querySelector('dialog[open]')) return;
     event.preventDefault();
     event.stopPropagation();
     this.close(true);
+  };
+
+  private readonly onSiblingPopoverOpen = (event: Event): void => {
+    if (!this.isOpen) return;
+    if (event instanceof CustomEvent && event.detail === this.popoverId) return;
+    this.close(false);
   };
 
   constructor(targetHeader: HTMLElement, send: (m: ClientMessage) => boolean) {
@@ -197,6 +205,7 @@ export class McpMenuComponent {
     document.addEventListener('pointerdown', this.onDocPointerDown);
     document.addEventListener('click', this.onDocClick);
     document.addEventListener('keydown', this.onDocKeyDown);
+    document.addEventListener(POPOVER_OPEN_EVENT, this.onSiblingPopoverOpen);
 
     this.render();
     this.unsubscribeMcp = store.on('mcp', () => {
@@ -212,10 +221,17 @@ export class McpMenuComponent {
 
   open(): void {
     if (this.destroyed) return;
+    const wasOpen = this.isOpen;
     this.isOpen = true;
+    if (!wasOpen) {
+      document.dispatchEvent(new CustomEvent(POPOVER_OPEN_EVENT, { detail: this.popoverId }));
+    }
     this.btn.setAttribute('aria-expanded', 'true');
     this.menu.hidden = false;
     this.render();
+    if (!wasOpen) {
+      this.menu.querySelector<HTMLElement>(FOCUSABLE_SELECTOR)?.focus({ preventScroll: true });
+    }
   }
 
   close(restoreFocus = false): void {
@@ -240,6 +256,7 @@ export class McpMenuComponent {
     document.removeEventListener('pointerdown', this.onDocPointerDown);
     document.removeEventListener('click', this.onDocClick);
     document.removeEventListener('keydown', this.onDocKeyDown);
+    document.removeEventListener(POPOVER_OPEN_EVENT, this.onSiblingPopoverOpen);
     this.wrap.remove();
   }
 

@@ -233,12 +233,18 @@ export class MeetingPanel {
     );
   }
 
-  /** Release store subscriptions, pending animation frames, and active model pickers. */
+  /** Release store subscriptions, DOM listeners, pending animation frames, and active model pickers. */
   destroy(): void {
     if (this.destroyed) return;
     this.destroyed = true;
     for (const unsub of this.unsubscribers) unsub();
     this.unsubscribers.length = 0;
+    this.el.removeEventListener('click', this.onClick);
+    this.el.removeEventListener('keydown', this.onKeydown);
+    this.el.removeEventListener('input', this.onInput);
+    this.el.removeEventListener('change', this.onChange);
+    this.el.removeEventListener('toggle', this.onToggle, true);
+    this.folderModal = null;
     this.cancelRunsStreamFlush();
     this.destroyStepPickers();
   }
@@ -427,9 +433,9 @@ export class MeetingPanel {
     const active = document.activeElement;
     let restore: (() => void) | undefined;
     if (active instanceof HTMLElement && el.contains(active)) {
-      const attr = [...active.attributes].find((a) => a.name.startsWith('data-'));
-      if (attr) {
-        const selector = `[${attr.name}="${CSS.escape(attr.value)}"]`;
+      const attrs = [...active.attributes].filter((a) => a.name.startsWith('data-'));
+      if (attrs.length > 0) {
+        const selector = attrs.map((a) => `[${a.name}="${CSS.escape(a.value)}"]`).join('');
         const field = active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement ? active : undefined;
         const range = field ? ([field.selectionStart, field.selectionEnd] as const) : undefined;
         restore = () => {
@@ -828,17 +834,23 @@ export class MeetingPanel {
     </li>`;
   }
 
+  private readonly onClick = (e: MouseEvent): void => this.handleClick(e);
+  private readonly onKeydown = (e: KeyboardEvent): void => this.handleKeydown(e);
+  private readonly onInput = (e: Event): void => this.handleInput(e);
+  private readonly onChange = (e: Event): void => this.handleChange(e);
+  private readonly onToggle = (e: Event): void => {
+    const d = e.target;
+    if (!(d instanceof HTMLDetailsElement) || !d.dataset.key) return;
+    if (d.open) this.open.add(d.dataset.key);
+    else this.open.delete(d.dataset.key);
+  };
+
   private bindEvents(): void {
-    this.el.addEventListener('click', (e) => this.handleClick(e));
-    this.el.addEventListener('keydown', (e) => this.handleKeydown(e));
-    this.el.addEventListener('input', (e) => this.handleInput(e));
-    this.el.addEventListener('change', (e) => this.handleChange(e));
-    this.el.addEventListener('toggle', (e) => {
-      const d = e.target as HTMLDetailsElement;
-      if (!d.dataset.key) return;
-      if (d.open) this.open.add(d.dataset.key);
-      else this.open.delete(d.dataset.key);
-    }, true);
+    this.el.addEventListener('click', this.onClick);
+    this.el.addEventListener('keydown', this.onKeydown);
+    this.el.addEventListener('input', this.onInput);
+    this.el.addEventListener('change', this.onChange);
+    this.el.addEventListener('toggle', this.onToggle, true);
   }
 
   private setSubview(next: Subview, focusTab = false): void {
@@ -1075,7 +1087,7 @@ export class MeetingPanel {
         <button type="button" class="btn small primary" data-folder-select disabled>Выбрать эту папку</button>
       </div>
       <p class="note" data-folder-path>${esc(this.cwd || 'Открываем каталог…')}</p>
-      <div class="folder-list" data-folder-list><p class="note">Загрузка</p></div>
+      <div class="folder-list" data-folder-list><p class="note">Загрузка…</p></div>
       ${this.projects.length ? `<div class="constructor-field"><span>Недавние проекты</span><div class="folder-list">
         ${this.projects.map((p) => `<button type="button" data-folder-quick="${esc(p)}">${icon('folder', 14)}<span>${esc(base(p))} (${esc(p)})</span></button>`).join('')}
       </div></div>` : ''}`;
@@ -1095,7 +1107,7 @@ export class MeetingPanel {
         listEl.innerHTML = '<p class="note">Нет связи с демоном</p>';
         return;
       }
-      listEl.innerHTML = '<p class="note">Загрузка</p>';
+      listEl.innerHTML = '<p class="note">Загрузка…</p>';
     };
 
     const modal = showModal({

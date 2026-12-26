@@ -14,6 +14,7 @@ export interface ShortcutsOptions {
   readonly onOpenSettings: () => void;
   readonly onToggleLimits?: () => void;
   readonly onEscape: () => void;
+  readonly isBlocked?: () => boolean;
   readonly triggerEl?: HTMLElement | null;
 }
 
@@ -56,6 +57,10 @@ function isEditableTarget(target: EventTarget | null): boolean {
 
 function hasOpenDialog(): boolean {
   return document.querySelector('dialog[open]') !== null;
+}
+
+function hasOpenDrawer(): boolean {
+  return document.querySelector('.drawer-backdrop:not([hidden])') !== null;
 }
 
 function buildLegendContent(entries: readonly ShortcutEntry[]): HTMLElement {
@@ -146,6 +151,7 @@ export function mountShortcuts(options: ShortcutsOptions): ShortcutsController {
       return;
     }
 
+    if (hasOpenDrawer() || options.isBlocked?.()) return;
     if (isEditableTarget(event.target) || event.repeat) return;
 
     if (event.key === '?') {

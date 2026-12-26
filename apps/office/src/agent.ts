@@ -95,6 +95,7 @@ const DARK_THEME: AgentTheme = {
 };
 
 const MAX_TITLE_CHARS = 28;
+const MAX_SAY_CHARS = 240;
 const MAX_TITLE_PX = 188;
 const MAX_MODEL_PX = 188;
 const BUBBLE_WRAP_PX = 184;
@@ -148,14 +149,27 @@ function truncateText(label: Text, raw: string, maxChars: number, maxPx: number)
     label.text = '';
     return '';
   }
-  let candidate = clean.length > maxChars ? `${clean.slice(0, maxChars - 1)}…` : clean;
-  label.text = candidate;
-  if (label.width <= maxPx) return candidate;
-  while (candidate.length > 2 && label.width > maxPx) {
-    candidate = candidate.slice(0, -1);
-    label.text = `${candidate}…`;
+  const base = clean.length > maxChars ? clean.slice(0, maxChars - 1) : clean;
+  const capped = clean.length > maxChars ? `${base}…` : clean;
+  label.text = capped;
+  if (label.width <= maxPx || base.length <= 1) return capped;
+
+  let lo = 1;
+  let hi = base.length;
+  let best = `${base.slice(0, 1)}…`;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const trial = `${base.slice(0, mid)}…`;
+    label.text = trial;
+    if (label.width <= maxPx) {
+      best = trial;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
   }
-  return `${candidate}…`;
+  label.text = best;
+  return best;
 }
 
 /** Crisp 12x12 vector activity badge drawn with Pixi Graphics (zero emojis). */
@@ -268,9 +282,10 @@ export class AgentSprite {
   private bubbleText: Text;
   private progressBar = new Graphics();
   private bubbleUntil = 0;
-  private currentBubbleText = '';
+  private sayText = '';
   private teamStage?: string;
   private teamProgress = 0;
+  private paintedBubbleKey = '';
   private t = Math.random() * 10;
   private skin: number;
   private hair: number;
@@ -364,21 +379,23 @@ export class AgentSprite {
   }
 
   /** Switch canvas typography, plates, bubbles, badges, and selection ring between light and dark themes. */
-  setTheme(dark: boolean): void {
+  setTheme(dark: boolean, force = false): void {
     const next = Boolean(dark);
-    if (next === this.dark) return;
+    if (!force && next === this.dark) return;
     this.dark = next;
     const theme = this.theme();
     this.name.style.fill = theme.plateInk;
     this.modelText.style.fill = theme.plateMuted;
     this.bubbleText.style.fill = theme.bubbleInk;
     this.bodyDirty = true;
+    this.lastPoseKey = '';
+    this.lastLookKey = '';
     this.lastRingKey = '';
     this.lastProgressKey = '';
+    this.lastLayoutKey = '';
+    this.paintedBubbleKey = '';
     this.relabel();
-    if (this.currentBubbleText) {
-      this.paintBubble(this.currentBubbleText);
-    }
+    this.syncBubble();
     this.draw();
   }
 
@@ -505,10 +522,9 @@ export class AgentSprite {
     this.updateHitArea();
   }
 
-  private paintBubble(text: string): void {
+  private paintBubble(text: string, hasBar: boolean): void {
     const theme = this.theme();
     this.bubbleText.text = text;
-    const hasBar = Boolean(this.teamStage);
     const w = Math.max(46, Math.min(BUBBLE_MAX_PX, Math.ceil(this.bubbleText.width) + 20));
     const hgt = Math.max(22, Math.ceil(this.bubbleText.height) + (hasBar ? 20 : 12));
     this.bubbleBg.clear();
@@ -526,38 +542,59 @@ export class AgentSprite {
     this.lastProgressKey = '';
   }
 
-  say(text: string, ms = 6000): void {
-    const trimmed = typeof text === 'string' ? text.trim() : '';
-    if (!trimmed) {
-      this.currentBubbleText = '';
-      this.bubbleText.text = '';
-      this.bubbleBg.clear();
-      this.progressBar.clear();
-      this.lastProgressKey = '';
-      this.bubbleUntil = 0;
+  private resolveBubble(): { text: string; hasBar: boolean } | null {
+    const now = performance.now();
+    const hasSay = this.sayText.length > 0;
+    const sayTimed = hasSay && now < this.bubbleUntil;
+    if (this.teamStage) {
+      if (sayTimed) return { text: this.sayText, hasBar: false };
+      return { text: this.teamStage, hasBar: true };
+    }
+    const sayWanted = hasSay && (sayTimed || this.state.activity === 'wait' || this.selected);
+    return sayWanted ? { text: this.sayText, hasBar: false } : null;
+  }
+
+  private syncBubble(): { hasBar: boolean; visible: boolean } {
+    const active = this.resolveBubble();
+    if (!active) {
+      if (this.paintedBubbleKey !== '') {
+        this.bubbleText.text = '';
+        this.bubbleBg.clear();
+        this.progressBar.clear();
+        this.lastProgressKey = '';
+        this.paintedBubbleKey = '';
+      }
       this.bubble.visible = false;
+      return { hasBar: false, visible: false };
+    }
+    const key = `${active.hasBar ? 1 : 0}|${this.dark ? 1 : 0}|${active.text}`;
+    if (key !== this.paintedBubbleKey) {
+      this.paintBubble(active.text, active.hasBar);
+      this.paintedBubbleKey = key;
+    }
+    this.bubble.visible = true;
+    return { hasBar: active.hasBar, visible: true };
+  }
+
+  say(text: string, ms = 6000): void {
+    const raw = typeof text === 'string' ? text.trim() : '';
+    if (!raw) {
+      this.sayText = '';
+      this.bubbleUntil = 0;
+      this.syncBubble();
       return;
     }
-    this.currentBubbleText = trimmed;
-    this.paintBubble(trimmed);
+    this.sayText = raw.length > MAX_SAY_CHARS ? `${raw.slice(0, MAX_SAY_CHARS - 1)}…` : raw;
     this.bubbleUntil = performance.now() + ms;
+    this.syncBubble();
   }
 
   setTeamStage(stageText?: string, progress?: number): void {
-    const trimmed = typeof stageText === 'string' ? stageText.trim() : '';
-    this.teamStage = trimmed || undefined;
+    const raw = typeof stageText === 'string' ? stageText.trim() : '';
+    this.teamStage = raw ? (raw.length > MAX_SAY_CHARS ? `${raw.slice(0, MAX_SAY_CHARS - 1)}…` : raw) : undefined;
     this.teamProgress = progress ?? 0.5;
     this.lastProgressKey = '';
-    if (trimmed) {
-      this.say(trimmed, 1_000_000);
-    } else {
-      this.currentBubbleText = '';
-      this.bubbleText.text = '';
-      this.bubbleBg.clear();
-      this.progressBar.clear();
-      this.bubbleUntil = 0;
-      this.bubble.visible = false;
-    }
+    this.syncBubble();
   }
 
   walkTo(tile: Tile): void {
@@ -614,12 +651,9 @@ export class AgentSprite {
     this.view.zIndex = depth(this.pos.x, this.pos.y) + 2;
     this.draw();
 
-    const hasText = this.currentBubbleText.length > 0;
-    const bubbleWanted = performance.now() < this.bubbleUntil || this.state.activity === 'wait' || this.selected || Boolean(this.teamStage);
-    const bubbleOn = hasText && bubbleWanted;
-    this.bubble.visible = bubbleOn;
+    const bubbleState = this.syncBubble();
 
-    if (this.teamStage && bubbleOn) {
+    if (bubbleState.hasBar && bubbleState.visible) {
       const w = Math.max(46, Math.min(BUBBLE_MAX_PX, Math.ceil(this.bubbleText.width) + 20));
       const barW = Math.max(24, w - 20);
       const progress = this.teamProgress > 0

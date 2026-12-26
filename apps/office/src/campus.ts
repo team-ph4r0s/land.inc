@@ -116,7 +116,7 @@ const DARK_PALETTE: Palette = {
 
 export interface CampusHandle {
   update(dt: number): void;
-  setTheme(dark: boolean): void;
+  setTheme(dark: boolean, force?: boolean): void;
 }
 
 export function buildCampus(world: Container): CampusHandle {
@@ -275,6 +275,7 @@ export function buildCampus(world: Container): CampusHandle {
 
   let elapsed = 0;
   const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
+  let lastReduced = reducedMotion.matches;
   const placeCar = () => {
     const x = -3 + (18 + elapsed * 1.4) % 38;
     const p = iso(x, 27.5);
@@ -302,14 +303,21 @@ export function buildCampus(world: Container): CampusHandle {
 
   return {
     update(dt) {
-      if (!reducedMotion.matches) {
-        elapsed += dt;
-        placeCar();
-        placeRipples();
+      const reduced = reducedMotion.matches;
+      if (reduced) {
+        if (!lastReduced) {
+          lastReduced = true;
+          placeRipples();
+        }
+        return;
       }
+      lastReduced = false;
+      elapsed += dt;
+      placeCar();
+      placeRipples();
     },
-    setTheme(dark) {
-      if (dark === currentDark) return;
+    setTheme(dark, force = false) {
+      if (!force && dark === currentDark) return;
       applyTheme(dark);
     },
   };

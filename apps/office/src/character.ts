@@ -475,10 +475,10 @@ function headClearance(look: Look, customCap: boolean): number {
   if (look.civilian) return 4;
   switch (look.kind) {
     case 'fable':
+      return 17;
     case 'luna':
-      return 15;
     case 'astra':
-      return 13;
+      return 15;
     case 'gemini':
       return 12;
     case 'demo':

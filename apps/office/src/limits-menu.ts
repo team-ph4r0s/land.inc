@@ -20,6 +20,8 @@ import { formatCountdown, formatTokens, providerLabel, providerShort, randomId }
 
 const POPOVER_TITLE = 'Лимиты и квоты';
 const COUNTDOWN_TICK_MS = 1_000;
+const POPOVER_OPEN_EVENT = 'land:popover-open';
+const FOCUSABLE_SELECTOR = 'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])';
 
 const AUTH_MODE_LABEL: Record<ProviderAuthMode, string> = {
   'subscription-cli': 'Подписка (CLI)',
@@ -79,7 +81,9 @@ function hasActiveCooldown(list: readonly ProviderQuotaSnapshot[], now: number):
 
 function renderWindow(w: RateLimitWindow, now: number): string {
   const pct = windowPercent(w);
-  const resetText = w.resetsAt && w.resetsAt > now ? ` · сброс через ${formatCountdown(w.resetsAt, now)}` : '';
+  const resetHtml = w.resetsAt && w.resetsAt > now
+    ? ` · сброс через <span data-countdown-until="${Math.floor(w.resetsAt)}">${esc(formatCountdown(w.resetsAt, now))}</span>`
+    : '';
   const numericText = pct !== undefined
     ? `${pct}%`
     : typeof w.used === 'number' && typeof w.limit === 'number' && w.limit > 0
@@ -95,7 +99,7 @@ function renderWindow(w: RateLimitWindow, now: number): string {
     <div class="limit-window ${tone}">
       <div class="limit-window-head">
         <span>${esc(w.label)}</span>
-        <span class="limit-window-val">${esc(numericText)}${esc(resetText)}</span>
+        <span class="limit-window-val">${esc(numericText)}${resetHtml}</span>
       </div>
       ${bar}
     </div>
@@ -107,7 +111,7 @@ function renderModelRow(m: ModelUsageEntry, now: number): string {
     ? `${formatTokens(m.inputTokens)} → ${formatTokens(m.outputTokens)} ток`
     : '';
   const cool = m.rateLimitedUntil && m.rateLimitedUntil > now
-    ? `<span class="badge failed">пауза ${esc(formatCountdown(m.rateLimitedUntil, now))}</span>`
+    ? `<span class="badge failed">пауза <span data-countdown-until="${Math.floor(m.rateLimitedUntil)}">${esc(formatCountdown(m.rateLimitedUntil, now))}</span></span>`
     : '';
   const parts = [
     `${m.requestsDay} за сут.`,
@@ -134,7 +138,7 @@ function renderProviderCard(executor: Executor, snap: ProviderQuotaSnapshot | un
   const nearLimit = !cooling && snap?.status === 'near-limit';
 
   const statusBadge = cooling
-    ? `<span class="badge failed">${icon('pause', 11)}<span>Пауза ${esc(formatCountdown(snap!.cooldownUntil!, now))}</span></span>`
+    ? `<span class="badge failed">${icon('pause', 11)}<span>Пауза <span data-countdown-until="${Math.floor(snap!.cooldownUntil!)}">${esc(formatCountdown(snap!.cooldownUntil!, now))}</span></span></span>`
     : nearLimit
       ? '<span class="badge warn">Близко к лимиту</span>'
       : '';
@@ -238,11 +242,17 @@ export class LimitsMenuComponent {
   };
 
   private readonly onDocKeyDown = (event: KeyboardEvent): void => {
-    if (!this.isOpen || event.isComposing || event.key !== 'Escape') return;
+    if (!this.isOpen || event.defaultPrevented || event.isComposing || event.key !== 'Escape') return;
     if (document.querySelector('dialog[open]')) return;
     event.preventDefault();
     event.stopPropagation();
     this.close(true);
+  };
+
+  private readonly onSiblingPopoverOpen = (event: Event): void => {
+    if (!this.isOpen) return;
+    if (event instanceof CustomEvent && event.detail === this.popoverId) return;
+    this.close(false);
   };
 
   constructor(targetHeader: HTMLElement, send: (m: ClientMessage) => boolean, options: LimitsMenuOptions = {}) {
@@ -281,12 +291,17 @@ export class LimitsMenuComponent {
     document.addEventListener('pointerdown', this.onDocPointerDown);
     document.addEventListener('click', this.onDocClick);
     document.addEventListener('keydown', this.onDocKeyDown);
+    document.addEventListener(POPOVER_OPEN_EVENT, this.onSiblingPopoverOpen);
 
     this.render();
     this.unsubscribe = store.on('quotas', () => {
       this.render();
       this.syncCountdownTimer();
     });
+  }
+
+  isOpenState(): boolean {
+    return this.isOpen;
   }
 
   toggle(): void {
@@ -296,11 +311,18 @@ export class LimitsMenuComponent {
 
   open(): void {
     if (this.destroyed) return;
+    const wasOpen = this.isOpen;
     this.isOpen = true;
+    if (!wasOpen) {
+      document.dispatchEvent(new CustomEvent(POPOVER_OPEN_EVENT, { detail: this.popoverId }));
+    }
     this.btn.setAttribute('aria-expanded', 'true');
     this.menu.hidden = false;
     this.render();
     this.syncCountdownTimer();
+    if (!wasOpen) {
+      this.menu.querySelector<HTMLElement>(FOCUSABLE_SELECTOR)?.focus({ preventScroll: true });
+    }
   }
 
   close(restoreFocus = false): void {
@@ -325,6 +347,7 @@ export class LimitsMenuComponent {
     document.removeEventListener('pointerdown', this.onDocPointerDown);
     document.removeEventListener('click', this.onDocClick);
     document.removeEventListener('keydown', this.onDocKeyDown);
+    document.removeEventListener(POPOVER_OPEN_EVENT, this.onSiblingPopoverOpen);
     this.wrap.remove();
   }
 
@@ -333,6 +356,21 @@ export class LimitsMenuComponent {
       window.clearInterval(this.countdownTimer);
       this.countdownTimer = null;
     }
+  }
+
+  private updateCountdowns(now: number): boolean {
+    let expired = false;
+    this.menu.querySelectorAll<HTMLElement>('[data-countdown-until]').forEach((el) => {
+      const until = Number(el.dataset.countdownUntil);
+      if (!Number.isFinite(until)) return;
+      if (until <= now) {
+        expired = true;
+        el.textContent = '0 с';
+        return;
+      }
+      el.textContent = formatCountdown(until, now);
+    });
+    return expired;
   }
 
   private syncCountdownTimer(): void {
@@ -346,14 +384,56 @@ export class LimitsMenuComponent {
         this.clearCountdownTimer();
         return;
       }
-      this.render();
-      if (!hasActiveCooldown(store.quotas, Date.now())) {
+      const now = Date.now();
+      const expired = this.updateCountdowns(now);
+      const stillCooling = hasActiveCooldown(store.quotas, now);
+      if (expired || !stillCooling) {
+        this.render();
+      }
+      if (!stillCooling) {
         this.clearCountdownTimer();
       }
     }, COUNTDOWN_TICK_MS);
   }
 
+  private captureFocusKey(): string | null {
+    const active = document.activeElement;
+    if (!(active instanceof HTMLElement) || !this.menu.contains(active)) return null;
+    if (active.hasAttribute('data-limits-refresh')) return 'refresh';
+    if (active.hasAttribute('data-limits-close')) return 'close';
+    if (active.hasAttribute('data-limits-settings')) return 'settings';
+    if (active.tagName === 'SUMMARY') {
+      const id = active.closest<HTMLElement>('[data-limit-provider]')?.dataset.limitProvider;
+      if (id) return `models:${id}`;
+    }
+    return null;
+  }
+
+  private restoreFocusKey(key: string | null): void {
+    if (!key || !this.isOpen) return;
+    if (key === 'refresh') {
+      this.menu.querySelector<HTMLElement>('[data-limits-refresh]')?.focus({ preventScroll: true });
+      return;
+    }
+    if (key === 'close') {
+      this.menu.querySelector<HTMLElement>('[data-limits-close]')?.focus({ preventScroll: true });
+      return;
+    }
+    if (key === 'settings') {
+      this.menu.querySelector<HTMLElement>('[data-limits-settings]')?.focus({ preventScroll: true });
+      return;
+    }
+    if (key.startsWith('models:')) {
+      const id = key.slice('models:'.length);
+      const target = Array.from(this.menu.querySelectorAll<HTMLElement>('[data-limit-provider]'))
+        .find((el) => el.dataset.limitProvider === id)
+        ?.querySelector<HTMLElement>('details.limit-models > summary');
+      target?.focus({ preventScroll: true });
+    }
+  }
+
   private render(): void {
+    if (this.destroyed) return;
     const now = Date.now();
     const dotState = resolveDotState(store.quotas, now);
     const dotClass = dotState === 'ok' ? 'active' : dotState === 'warn' ? 'missing' : dotState === 'bad' ? 'failed' : 'idle';
@@ -361,6 +441,7 @@ export class LimitsMenuComponent {
 
     if (!this.isOpen) return;
 
+    const focusKey = this.captureFocusKey();
     const openModels = new Set<string>();
     this.menu.querySelectorAll<HTMLDetailsElement>('.limit-provider[data-limit-provider] details[open]').forEach((d) => {
       const id = d.closest<HTMLElement>('[data-limit-provider]')?.dataset.limitProvider;
@@ -387,5 +468,7 @@ export class LimitsMenuComponent {
         <button type="button" class="btn small" data-limits-settings>${icon('sliders', 13)} Правила и бюджеты</button>
       </div>
     `;
+
+    this.restoreFocusKey(focusKey);
   }
 }

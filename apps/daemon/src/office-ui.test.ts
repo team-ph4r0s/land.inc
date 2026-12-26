@@ -412,9 +412,9 @@ test('messageHtml supports GFM tables, lists, blockquotes, inline code and headi
   assert.ok(html.includes('<del>зачёркнутым</del>'));
   assert.ok(html.includes('<blockquote class="md-quote"><p>Цитата с <code>code</code>.</p></blockquote>'));
   assert.ok(html.includes('<table class="md-table">'));
-  assert.ok(html.includes('<th style="text-align:left">Имя</th>'));
-  assert.ok(html.includes('<th style="text-align:center">Значение</th>'));
-  assert.ok(html.includes('<th style="text-align:right">Выравнивание</th>'));
+  assert.ok(html.includes('<th class="md-align-left">Имя</th>'));
+  assert.ok(html.includes('<th class="md-align-center">Значение</th>'));
+  assert.ok(html.includes('<th class="md-align-right">Выравнивание</th>'));
   assert.ok(html.includes('<code>1|2</code>'));
   assert.ok(html.includes('<ul class="md-list"><li>первый</li><li>второй</li></ul>'));
   assert.ok(html.includes('<ol class="md-list" start="3"><li>третий</li><li>четвёртый</li></ol>'));

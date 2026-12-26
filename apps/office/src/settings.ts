@@ -7,6 +7,7 @@
 import {
   DEFAULT_ORCHESTRATION,
   EXECUTOR_IDS,
+  MCP_IDS,
   type BackupFile,
   type ClientMessage,
   type DeepPartial,
@@ -104,7 +105,7 @@ const SECTION_ORDER: readonly SettingsSection[] = [
 
 const SECTION_LABELS: Record<SettingsSection, string> = {
   general: 'Общие и интерфейс',
-  providers: 'Провайдеры и Сканер',
+  providers: 'Провайдеры и сканер',
   mcp: 'Инструменты MCP',
   teams: 'Команды и оркестрация',
   security: 'Безопасность и диагностика',
@@ -151,6 +152,7 @@ const PLATFORM_LABEL: Record<string, string> = {
 };
 
 const DEFAULT_OLLAMA_URL = 'http://127.0.0.1:11434';
+const MAX_BACKUP_BYTES = 5 * 1024 * 1024;
 const VALID_BACKUP_VERSIONS = new Set(['1.5', '2.0']);
 const OFFLINE_MESSAGE = 'Нет соединения с демоном. Повторите действие после подключения.';
 const DIAGNOSTICS_TIMEOUT_MS = 8_000;
@@ -192,6 +194,9 @@ function validateHttpUrl(raw: string): { ok: true; url: string } | { ok: false; 
     const parsed = new URL(trimmed);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
       return { ok: false, error: 'Укажите адрес с протоколом http:// или https://' };
+    }
+    if (parsed.username || parsed.password) {
+      return { ok: false, error: 'Адрес сервера не должен содержать логин или пароль' };
     }
     if (!parsed.hostname) {
       return { ok: false, error: 'Укажите корректное имя хоста или IP-адрес' };
@@ -1216,8 +1221,8 @@ export class SettingsPanel {
       const usageNote = quota ? `${quota.requestsHour}/ч · ${quota.requestsDay}/сут.` : '0/ч · 0/сут.';
       return `<tr>
         <td><span class="provider-tag ${esc(ex)}" data-provider="${esc(ex)}">${esc(providerShort(ex))}</span></td>
-        <td><input type="number" min="0" max="10000" placeholder="—" aria-label="Лимит в час для ${esc(providerLabel(ex))}" data-budget-executor="${esc(ex)}" data-budget-field="hourlyRequests" value="${b?.hourlyRequests ? esc(String(b.hourlyRequests)) : ''}" /></td>
-        <td><input type="number" min="0" max="100000" placeholder="—" aria-label="Лимит в сутки для ${esc(providerLabel(ex))}" data-budget-executor="${esc(ex)}" data-budget-field="dailyRequests" value="${b?.dailyRequests ? esc(String(b.dailyRequests)) : ''}" /></td>
+        <td><input id="budget-${esc(ex)}-hourlyRequests" type="number" min="0" max="10000" placeholder="—" aria-label="Лимит в час для ${esc(providerLabel(ex))}" data-budget-executor="${esc(ex)}" data-budget-field="hourlyRequests" value="${b?.hourlyRequests ? esc(String(b.hourlyRequests)) : ''}" /></td>
+        <td><input id="budget-${esc(ex)}-dailyRequests" type="number" min="0" max="100000" placeholder="—" aria-label="Лимит в сутки для ${esc(providerLabel(ex))}" data-budget-executor="${esc(ex)}" data-budget-field="dailyRequests" value="${b?.dailyRequests ? esc(String(b.dailyRequests)) : ''}" /></td>
         <td class="note">${esc(usageNote)}</td>
       </tr>`;
     }).join('');
@@ -1636,6 +1641,7 @@ export class SettingsPanel {
 
     if (target.dataset.providerOverride && target instanceof HTMLInputElement) {
       const ex = target.dataset.providerOverride as Executor;
+      if (!EXECUTOR_IDS.includes(ex)) return;
       const val = target.value.trim() || undefined;
       void this.update(
         { providers: { [ex]: { pathOverride: val } } },
@@ -1704,6 +1710,7 @@ export class SettingsPanel {
     const scanUseBtn = target.closest<HTMLButtonElement>('[data-scan-use]');
     if (scanUseBtn) {
       const ex = scanUseBtn.dataset.scanUse as Executor;
+      if (!EXECUTOR_IDS.includes(ex)) return;
       const path = scanUseBtn.dataset.path ?? '';
       if (!path) return;
       void this.update(
@@ -1716,6 +1723,7 @@ export class SettingsPanel {
     const mcpInstallBtn = target.closest<HTMLButtonElement>('[data-mcp-install]');
     if (mcpInstallBtn) {
       const id = mcpInstallBtn.dataset.mcpInstall as McpId;
+      if (!MCP_IDS.includes(id)) return;
       void this.installMcp(id);
       return;
     }
@@ -1923,6 +1931,10 @@ export class SettingsPanel {
     const file = fileInput.files?.[0];
     fileInput.value = '';
     if (!file) return;
+    if (file.size > MAX_BACKUP_BYTES) {
+      showToast(`Файл резервной копии слишком большой (максимум ${formatBytes(MAX_BACKUP_BYTES)})`, 'bad');
+      return;
+    }
 
     const reader = new FileReader();
     reader.onload = (e) => {

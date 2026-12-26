@@ -15,7 +15,7 @@ const CUSTOM_ARM_ACTIONS: ReadonlySet<Action> = new Set<Action>([
 const ENERGETIC_ACTIONS: ReadonlySet<Action> = new Set<Action>(['juggle', 'dance', 'wave', 'scooter']);
 
 const STATIC_ACTIONS: ReadonlySet<Action> = new Set<Action>([
-  'watch', 'read', 'coffee', 'phone', 'pocket', 'snack', 'glasses', 'yawn',
+  'watch', 'read', 'coffee', 'phone', 'snack', 'glasses', 'yawn',
   'stretch', 'flex', 'sneak', 'highfive', 'walk',
 ]);
 
@@ -33,6 +33,7 @@ const LOW_FREQ_ACTIONS: Partial<Record<Action, number>> = {
   cheer: 8,
   recover: 8,
   stumble: 8,
+  pocket: 10,
 };
 
 function residentAnimBucket(action: Action, moving: boolean, calm: boolean, t: number): number {
@@ -99,12 +100,13 @@ class ResidentSprite {
     world.addChild(this.view);
   }
 
-  setTheme(dark: boolean): void {
-    if (this.dark === dark) return;
+  setTheme(dark: boolean, force = false): void {
+    if (!force && this.dark === dark) return;
     this.dark = dark;
     const pal = platePalette(dark);
     this.name.style.fill = pal.name;
     this.caption.style.fill = pal.caption;
+    this.lastBodyKey = '';
     this.lastPlateKey = '';
   }
 
@@ -296,9 +298,13 @@ class ResidentSprite {
   }
 
   destroy(): void {
-    this.view.off('pointertap', this.onTap);
-    this.view.off('pointerover', this.onOver);
-    this.view.off('pointerout', this.onOut);
+    try {
+      this.view.off('pointertap', this.onTap);
+      this.view.off('pointerover', this.onOver);
+      this.view.off('pointerout', this.onOut);
+    } catch {
+      // Ignore listener teardown errors on already-destroyed display objects.
+    }
     try {
       this.view.removeFromParent();
       if (!this.view.destroyed) this.view.destroy({ children: true, texture: true, context: true, style: true });
@@ -330,10 +336,10 @@ export class OfficeResidents {
     this.zoom = zoom;
   }
 
-  setTheme(dark: boolean): void {
-    if (this.dark === dark) return;
+  setTheme(dark: boolean, force = false): void {
+    if (!force && this.dark === dark) return;
     this.dark = dark;
-    for (const s of this.sprites) s.setTheme(dark);
+    for (const s of this.sprites) s.setTheme(dark, force);
   }
 
   setMode(mode: 'on' | 'calm' | 'off'): void {

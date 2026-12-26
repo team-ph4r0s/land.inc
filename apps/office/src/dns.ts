@@ -1,6 +1,6 @@
 import type { ClientMessage, DnsAdapter, DnsFamily, DnsProbe, DnsSettings, DnsState, ServerMessage } from '@land/protocol';
 import { icon } from './icons';
-import { detectOs, esc, type ClientOs } from './utils';
+import { detectOs, esc, randomId, type ClientOs } from './utils';
 
 type Operation = 'read' | 'test' | 'apply' | 'restore';
 type FamilyKey = 'ipv4' | 'ipv6';
@@ -33,7 +33,7 @@ const FAMILIES: readonly FamilyKey[] = ['ipv4', 'ipv6'];
 
 const OS_COPY: Record<ClientOs, OsCopy> = {
   windows: {
-    intro: 'DNS выбранного сетевого адаптера (PowerShell) действует для всех использующих его приложений, включая CLI агентов. VPN и приложения со своим DNS или DoH могут использовать другие серверы.',
+    intro: 'DNS выбранного сетевого адаптера (PowerShell) действует для всех использующих его приложений, включая CLI-агентов. VPN и приложения со своим DNS или DoH могут использовать другие серверы.',
     refreshBtn: 'Обновить адаптеры и DNS',
     adapterLabel: 'Сетевой адаптер',
     emptyList: 'Нет доступных активных адаптеров.',
@@ -49,7 +49,7 @@ const OS_COPY: Record<ClientOs, OsCopy> = {
     pendingRead: 'Читаем настройки сетевых адаптеров...',
   },
   macos: {
-    intro: 'DNS выбранной сетевой службы (networksetup) действует для всех использующих её приложений, включая CLI агентов. VPN и приложения со своим DNS или DoH могут использовать другие серверы.',
+    intro: 'DNS выбранной сетевой службы (networksetup) действует для всех использующих её приложений, включая CLI-агентов. VPN и приложения со своим DNS или DoH могут использовать другие серверы.',
     refreshBtn: 'Обновить службы и DNS',
     adapterLabel: 'Сетевая служба',
     emptyList: 'Нет доступных сетевых служб.',
@@ -65,7 +65,7 @@ const OS_COPY: Record<ClientOs, OsCopy> = {
     pendingRead: 'Читаем настройки сетевых служб...',
   },
   linux: {
-    intro: 'DNS выбранного сетевого подключения (NetworkManager / nmcli или systemd-resolved / resolvectl) действует для всех использующих его приложений, включая CLI агентов. VPN и приложения со своим DNS или DoH могут использовать другие серверы.',
+    intro: 'DNS выбранного сетевого подключения (NetworkManager / nmcli или systemd-resolved / resolvectl) действует для всех использующих его приложений, включая CLI-агентов. VPN и приложения со своим DNS или DoH могут использовать другие серверы.',
     refreshBtn: 'Обновить подключения и DNS',
     adapterLabel: 'Сетевое подключение',
     emptyList: 'Нет доступных активных подключений.',
@@ -364,7 +364,7 @@ export class DnsPanel {
           <p>IPv6: ${esc(formatFamilySummary(backup.settings.ipv6, backup.settings.ipv6.mode === 'unknown' && unboundIpv6, copy))}</p>
           <button type="button" class="btn" data-restore>Восстановить прежние настройки</button>
         </div>` : ''}
-        <div class="dns-confirm" data-confirm hidden></div>`
+        <div class="dns-confirm" data-confirm role="alertdialog" aria-label="Подтверждение изменения DNS" hidden></div>`
       : `<p class="note">${esc(this.state ? copy.emptyList : copy.notLoaded)}</p>`;
 
     this.el.innerHTML = `<section class="dns-panel">
@@ -484,7 +484,7 @@ export class DnsPanel {
 
   private request(op: Operation): void {
     if (this.pending) return;
-    const requestId = crypto.randomUUID();
+    const requestId = randomId('dns');
     const adapter = this.adapter();
     const copy = this.copy();
     let msg: ClientMessage;

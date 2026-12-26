@@ -19,7 +19,7 @@ export interface Scene {
   /** Cork board on the left wall: the task board. */
   board: Graphics;
   /** Switch studio surfaces and lighting between Mineral Studio daylight and Night Drafting dark mode. */
-  setTheme(dark: boolean): void;
+  setTheme(dark: boolean, force?: boolean): void;
 }
 
 interface Palette {
@@ -464,8 +464,8 @@ export function buildScene(world: Container): Scene {
     desks,
     racks,
     board,
-    setTheme(dark: boolean): void {
-      if (dark === currentDark) return;
+    setTheme(dark: boolean, force = false): void {
+      if (!force && dark === currentDark) return;
       currentDark = dark;
       render(currentDark);
     },

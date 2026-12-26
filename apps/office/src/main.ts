@@ -76,6 +76,7 @@ type SafariGestureEvent = Event & { scale?: number; clientX?: number; clientY?: 
 type ThemeableOffice = Office & {
   setTheme?: (dark: boolean) => void;
   setAgents?: (agents: AgentProfile[]) => void;
+  forceRedraw?: () => void;
   destroy?: () => void;
 };
 
@@ -453,6 +454,7 @@ meeting.onOpenOrchestrationSettings = () => {
 
 const dns = new DnsPanel(sidebar.dnsPane, (m) => sendMsg(m));
 const updatePanel = new UpdatePanel(sidebar.updatesPane, (m) => sendMsg(m));
+onCleanup(() => updatePanel.destroy());
 const settingsPanel = new SettingsPanel(sidebar.settingsPane, (m) => sendMsg(m));
 
 const appBar = document.querySelector<HTMLElement>('.app-bar')!;
@@ -465,6 +467,22 @@ const limitsMenu = new LimitsMenuComponent(appBar, (m) => sendMsg(m), {
   },
 });
 onCleanup(() => limitsMenu.destroy());
+
+// Keep header popovers mutually exclusive regardless of trigger (click, shortcut, programmatic).
+const originalMcpOpen = mcpMenu.open.bind(mcpMenu);
+const originalLimitsOpen = limitsMenu.open.bind(limitsMenu);
+mcpMenu.open = () => {
+  limitsMenu.close(false);
+  originalMcpOpen();
+};
+limitsMenu.open = () => {
+  mcpMenu.close(false);
+  originalLimitsOpen();
+};
+
+function isMenuExpanded(selector: string): boolean {
+  return appBar.querySelector(selector)?.getAttribute('aria-expanded') === 'true';
+}
 
 const bannerEl = document.getElementById('connection-banner');
 if (bannerEl) {
@@ -491,8 +509,14 @@ const shortcuts = mountShortcuts({
   onOpenSettings: () => sidebar.show('settings'),
   onToggleLimits: () => limitsMenu.toggle(),
   onEscape: () => {
-    mcpMenu.close?.();
-    limitsMenu.close?.();
+    if (isMenuExpanded('.limits-menu-btn')) {
+      limitsMenu.close(true);
+      return;
+    }
+    if (isMenuExpanded('.mcp-menu-btn:not(.limits-menu-btn)')) {
+      mcpMenu.close(true);
+      return;
+    }
     sidebar.closeDrawers();
   },
   triggerEl: document.getElementById('shortcuts-toggle'),
@@ -668,13 +692,19 @@ function handleServerMessage(m: ServerMessage): void {
       if (versionBtn) {
         const busy = m.state.phase === 'switching' || m.state.phase === 'preparing';
         if (versionChanged && !busy) {
-          versionBtn.textContent = 'Обновление готово';
+          const label = 'Обновление готово';
+          versionBtn.textContent = label;
+          versionBtn.setAttribute('aria-label', label);
           versionBtn.classList.add('available');
         } else if (m.state.available) {
-          versionBtn.textContent = `Доступна ${m.state.available.version}`;
+          const label = `Доступна ${m.state.available.version}`;
+          versionBtn.textContent = label;
+          versionBtn.setAttribute('aria-label', label);
           versionBtn.classList.add('available');
         } else {
-          versionBtn.textContent = `Версия ${m.state.current}`;
+          const label = `Версия ${m.state.current}`;
+          versionBtn.textContent = label;
+          versionBtn.setAttribute('aria-label', label);
           versionBtn.classList.remove('available');
         }
       }
@@ -880,6 +910,7 @@ function attachContextLossListeners(pixiApp: Application): void {
     hideWebglFallback();
     repaintScene();
     syncOfficeTheme(currentTheme() === 'dark');
+    office?.forceRedraw?.();
     preserveCameraOnResize();
     pixiApp?.ticker?.start();
   });
@@ -1088,7 +1119,8 @@ async function initScene(): Promise<void> {
     officeInstance.setTasks(board.running);
     applyFps();
 
-    pixiApp.ticker.add((t) => {
+    const onTick = (t: { deltaMS: number }): void => {
+      if (disposed) return;
       const dt = Math.min(t.deltaMS / 1000, 0.1);
       if (cameraAnim && world) {
         cameraAnim.elapsed += dt;
@@ -1102,7 +1134,9 @@ async function initScene(): Promise<void> {
       }
       officeInstance.update(dt);
       campus.update(dt);
-    });
+    };
+    pixiApp.ticker.add(onTick);
+    onCleanup(() => pixiApp.ticker.remove(onTick));
 
     fit(true);
     const resizeObserver = new ResizeObserver(() => preserveCameraOnResize());

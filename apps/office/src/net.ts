@@ -284,7 +284,12 @@ async function resolveConnectionTarget(controller: AbortController): Promise<Tok
     if (!custom) {
       return { ok: false, state: 'daemon_unreachable', detail: 'Указан некорректный адрес службы' };
     }
-    const res = await fetchTokenFromUrl(`${custom.httpBase}/token`, { method: 'GET' }, false, controller);
+    const res = await fetchTokenFromUrl(
+      `${custom.httpBase}/token`,
+      { method: 'GET', headers: { [CLIENT_HEADER_NAME]: CLIENT_HEADER_VALUE } },
+      false,
+      controller,
+    );
     if (!res.ok) return res;
     return {
       ok: true,
@@ -322,7 +327,12 @@ async function resolveConnectionTarget(controller: AbortController): Promise<Tok
     return primary;
   }
 
-  const legacy = await fetchTokenFromUrl(`${LEGACY_HTTP_BASE}/token`, { method: 'GET' }, false, controller);
+  const legacy = await fetchTokenFromUrl(
+    `${LEGACY_HTTP_BASE}/token`,
+    { method: 'GET', headers: { [CLIENT_HEADER_NAME]: CLIENT_HEADER_VALUE } },
+    false,
+    controller,
+  );
   if (!legacy.ok) return legacy;
   return {
     ok: true,

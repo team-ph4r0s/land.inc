@@ -184,7 +184,7 @@ function buildProviderInstallDetailsHtml(os: ClientOs, readySet: ReadonlySet<Exe
     const status = readySet.has(ex) ? 'подключён' : 'не найден';
     const hint = PROVIDER_META[ex].installHint[os];
     return (
-      `<div style="margin-top:0.375rem;">` +
+      `<div class="onb-hint-row">` +
       `<strong>${esc(providerLabel(ex))}</strong> (${esc(status)})` +
       `<div class="note">${esc(hint)}</div>` +
       `</div>`
@@ -192,8 +192,8 @@ function buildProviderInstallDetailsHtml(os: ClientOs, readySet: ReadonlySet<Exe
   }).join('');
 
   return (
-    `<details data-onboarding-hints style="margin-top:0.375rem;">` +
-    `<summary class="note" style="cursor:pointer;">Команды установки для ${esc(OS_LABEL[os])}</summary>` +
+    `<details class="onb-hints" data-onboarding-hints>` +
+    `<summary class="note onb-hints-summary">Команды установки для ${esc(OS_LABEL[os])}</summary>` +
     rows +
     `</details>`
   );
@@ -222,10 +222,10 @@ function buildScanResultsHtml(store: Store): string {
   const rows = visible.map((candidate) => {
     const statusLabel = candidate.works ? '' : ' (не запускается)';
     return (
-      `<li style="display:flex;align-items:baseline;gap:0.375rem;min-width:0;font-size:0.75rem;line-height:1.35;">` +
-      `<strong style="flex-shrink:0;color:var(--ink);">${esc(providerShort(candidate.executor))}</strong>` +
-      `<code style="min-width:0;overflow-wrap:anywhere;background:var(--surface-2);color:var(--ink);">${esc(candidate.path)}</code>` +
-      (statusLabel ? `<span class="note" style="flex-shrink:0;">${esc(statusLabel)}</span>` : '') +
+      `<li class="onb-scan-item">` +
+      `<strong class="onb-scan-provider">${esc(providerShort(candidate.executor))}</strong>` +
+      `<code class="onb-scan-path">${esc(candidate.path)}</code>` +
+      (statusLabel ? `<span class="note onb-scan-note">${esc(statusLabel)}</span>` : '') +
       `</li>`
     );
   }).join('');
@@ -235,9 +235,9 @@ function buildScanResultsHtml(store: Store): string {
     : '';
 
   return (
-    `<div data-onb-scan-results role="status" style="display:flex;flex-direction:column;gap:0.25rem;margin-top:0.25rem;padding:0.5rem 0.625rem;border:1px solid var(--line);border-radius:var(--radius-xs);background:var(--panel);color:var(--ink);">` +
-    `<div class="note" style="font-weight:600;color:var(--ink-2);">${esc(summary)}</div>` +
-    `<ul style="list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:0.25rem;max-height:7.5rem;overflow-y:auto;">` +
+    `<div class="onb-scan-box" data-onb-scan-results role="status">` +
+    `<div class="note onb-scan-title">${esc(summary)}</div>` +
+    `<ul class="onb-scan-list">` +
     rows +
     `</ul>` +
     overflowNote +
@@ -262,12 +262,12 @@ function buildProviderStepBodyHtml(
     : '';
 
   return (
-    `<span aria-hidden="true" style="display:inline-flex;flex-shrink:0;margin-top:0.125rem;color:currentColor;">${icon(ready.length > 0 ? 'check' : 'search', 16)}</span>` +
-    `<div style="display:flex;flex-direction:column;gap:0.375rem;min-width:0;flex:1;">` +
+    `<span class="onb-step-icon" aria-hidden="true">${icon(ready.length > 0 ? 'check' : 'search', 16)}</span>` +
+    `<div class="onb-stack">` +
     `<strong>1. Проверьте подключённые провайдеры</strong>` +
     `<div class="note">Доступно: ${ready.length} из ${total}. ${readyList}</div>` +
     `<div class="note">${esc(getOsQuickTip(os))}</div>` +
-    `<div class="row" style="display:flex;flex-wrap:wrap;gap:0.5rem;margin-top:0.125rem;">` +
+    `<div class="onb-row">` +
     `<button type="button" class="btn small" data-onb-act="scan-cli"${store.scanning ? ' disabled' : ''}>${icon('search', 14)} ${esc(scanLabel)}</button>` +
     providersBtn +
     `</div>` +
@@ -289,11 +289,11 @@ function buildThemeStepBodyHtml(currentTheme: ThemeMode): string {
   }).join('');
 
   return (
-    `<span aria-hidden="true" style="display:inline-flex;flex-shrink:0;margin-top:0.125rem;color:currentColor;">${icon('monitor', 16)}</span>` +
-    `<div style="display:flex;flex-direction:column;gap:0.375rem;min-width:0;flex:1;">` +
+    `<span class="onb-step-icon" aria-hidden="true">${icon('monitor', 16)}</span>` +
+    `<div class="onb-stack">` +
     `<strong>2. Выберите тему студии</strong>` +
     `<div class="note">Тему можно в любой момент переключить в верхней панели или настройках.</div>` +
-    `<div class="row" role="group" aria-label="Тема студии" style="display:flex;flex-wrap:wrap;gap:0.5rem;margin-top:0.125rem;">` +
+    `<div class="onb-row onb-theme-group" role="group" aria-label="Тема студии">` +
     buttons +
     `</div>` +
     `</div>`
@@ -302,11 +302,11 @@ function buildThemeStepBodyHtml(currentTheme: ThemeMode): string {
 
 function buildStartStepBodyHtml(): string {
   return (
-    `<span aria-hidden="true" style="display:inline-flex;flex-shrink:0;margin-top:0.125rem;color:currentColor;">${icon('compass', 16)}</span>` +
-    `<div style="display:flex;flex-direction:column;gap:0.375rem;min-width:0;flex:1;">` +
+    `<span class="onb-step-icon" aria-hidden="true">${icon('compass', 16)}</span>` +
+    `<div class="onb-stack">` +
     `<strong>3. Начните работу</strong>` +
     `<div class="note">Отправьте первую задачу, запустите команду или пройдите короткий тур по интерфейсу.</div>` +
-    `<div class="row" style="display:flex;flex-wrap:wrap;gap:0.5rem;margin-top:0.125rem;">` +
+    `<div class="onb-row">` +
     `<button type="button" class="btn small" data-onb-act="new-task">${icon('chat', 14)} Создать задачу</button>` +
     `<button type="button" class="btn small" data-onb-act="open-team">${icon('team', 14)} Открыть команду</button>` +
     `<button type="button" class="btn small" data-onb-act="start-tour">${icon('compass', 14)} Пройти тур по студии</button>` +
@@ -630,20 +630,20 @@ export function createOnboarding(options: OnboardingOptions): OnboardingControll
     tourPopover.setAttribute('aria-labelledby', titleId);
     tourPopover.setAttribute('aria-describedby', descId);
     tourPopover.innerHTML =
-      `<div style="display:flex;align-items:center;justify-content:space-between;gap:0.5rem;">` +
-      `<div style="display:flex;align-items:center;gap:0.5rem;min-width:0;">` +
-      `<span aria-hidden="true" style="display:inline-flex;color:var(--accent);">${icon(step.iconName, 16)}</span>` +
-      `<h4 id="${titleId}" style="margin:0;">${esc(step.title)}</h4>` +
+      `<div class="onb-popover-head">` +
+      `<div class="onb-popover-title-group">` +
+      `<span class="onb-popover-icon" aria-hidden="true">${icon(step.iconName, 16)}</span>` +
+      `<h4 class="onb-popover-title" id="${titleId}">${esc(step.title)}</h4>` +
       `</div>` +
-      `<div style="display:flex;align-items:center;gap:0.375rem;flex-shrink:0;">` +
-      `<span class="note" style="font-variant-numeric:tabular-nums;">${tourIndex + 1} / ${tourSteps.length}</span>` +
+      `<div class="onb-popover-meta">` +
+      `<span class="note onb-popover-step">${tourIndex + 1} / ${tourSteps.length}</span>` +
       `<button type="button" class="modal-close" data-tour-act="skip" aria-label="Закрыть тур">${icon('close', 14)}</button>` +
       `</div>` +
       `</div>` +
-      `<p id="${descId}" style="margin:0;">${esc(step.description)}</p>` +
+      `<p class="onb-popover-desc" id="${descId}">${esc(step.description)}</p>` +
       `<div class="tour-popover-actions">` +
       `<button type="button" class="btn small" data-tour-act="skip">Пропустить</button>` +
-      `<div style="display:flex;align-items:center;gap:0.375rem;">` +
+      `<div class="onb-popover-btns">` +
       `<button type="button" class="btn small" data-tour-act="prev"${isFirst ? ' disabled' : ''}>Назад</button>` +
       (isLast
         ? `<button type="button" class="btn small primary" data-tour-act="finish">${icon('check', 14)} Готово</button>`
@@ -757,13 +757,6 @@ export function createOnboarding(options: OnboardingOptions): OnboardingControll
         nextAction?.();
       },
     });
-
-    ctrl.modal.style.margin = 'auto';
-    ctrl.modal.style.width = 'min(32rem, calc(100vw - 3rem))';
-    ctrl.modal.style.maxWidth = 'calc(100vw - 3rem)';
-    ctrl.modal.style.maxHeight = 'calc(100dvh - 3rem)';
-    const modalCard = ctrl.modal.querySelector<HTMLElement>('.modal-card');
-    if (modalCard) modalCard.style.maxHeight = '100%';
 
     modalCtrl = ctrl;
     updateProviderStep();

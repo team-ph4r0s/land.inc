@@ -166,11 +166,20 @@ function defaultModelForExecutor(executor: Executor): string {
   return found?.id ?? '';
 }
 
+function minutesWord(n: number): string {
+  const abs = Math.abs(n);
+  const mod100 = abs % 100;
+  if (mod100 >= 11 && mod100 <= 14) return 'минут';
+  const mod10 = abs % 10;
+  if (mod10 === 1) return 'минута';
+  if (mod10 >= 2 && mod10 <= 4) return 'минуты';
+  return 'минут';
+}
+
 function timeoutLabel(ms: number | null): string {
   if (ms === null) return 'Без лимита';
   const minutes = Math.round(ms / 60_000);
-  if (minutes === 2) return '2 минуты';
-  return `${minutes} минут`;
+  return `${minutes} ${minutesWord(minutes)}`;
 }
 
 function exportFilename(name: string): string {
@@ -299,19 +308,10 @@ function parseImportedAdvanced(
   };
 }
 
-function parseImportedDraft(rawText: string): { ok: true; draft: AgentProfileDraft } | { ok: false; error: string } {
-  const trimmed = rawText.trim();
-  if (!trimmed) {
-    return { ok: false, error: 'Файл пуст.' };
-  }
-
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(trimmed);
-  } catch {
-    return { ok: false, error: 'Файл не является корректным JSON.' };
-  }
-
+/** Strictly validate and normalize an imported JSON agent profile draft. */
+export function parseAgentDraftImport(
+  parsed: unknown,
+): { ok: true; draft: AgentProfileDraft } | { ok: false; error: string } {
   if (!isRecord(parsed)) {
     return { ok: false, error: 'Ожидается JSON-объект с профилем сотрудника.' };
   }
@@ -404,6 +404,24 @@ function parseImportedDraft(rawText: string): { ok: true; draft: AgentProfileDra
       advanced: advRes.value,
     },
   };
+}
+
+function parseImportedDraft(
+  rawText: string,
+): { ok: true; draft: AgentProfileDraft } | { ok: false; error: string } {
+  const trimmed = rawText.trim();
+  if (!trimmed) {
+    return { ok: false, error: 'Файл пуст.' };
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return { ok: false, error: 'Файл не является корректным JSON.' };
+  }
+
+  return parseAgentDraftImport(parsed);
 }
 
 function buildAvatarSvg(outfitColor: string, accessory: Appearance['accessory'], executor: Executor): string {
@@ -941,7 +959,7 @@ export function openAgentConstructor(options: {
   renderAvatarPreview();
   updateCliFlags();
 
-  // Provider select (all 5 EXECUTOR_IDS always reachable, even before catalog scan)
+  // Provider select (all 6 EXECUTOR_IDS always reachable, even before catalog scan)
   executorSelect.addEventListener('change', () => {
     const next = executorSelect.value;
     if (!isExecutor(next) || next === currentExecutor) return;

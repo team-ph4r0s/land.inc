@@ -1,22 +1,17 @@
 import {
-  DEFAULT_ADVANCED,
   describeModel,
   EXECUTOR_IDS,
   MCP_IDS,
   ROLE_LABEL,
   type Activity,
   type AgentProfile,
-  type AgentProfileDraft,
-  type AgentRoleId,
   type AgentState,
-  type Appearance,
   type ClientMessage,
   type Executor,
   type LogEntry,
-  type McpId,
   type Source,
 } from '@land/protocol';
-import { openAgentConstructor } from './agent-constructor';
+import { openAgentConstructor, parseAgentDraftImport } from './agent-constructor';
 import { icon, type IconName } from './icons';
 import { store } from './store';
 import { esc, showModal, showToast } from './ui-kit';
@@ -29,8 +24,6 @@ type DrawerTab = 'settings' | 'dns' | 'updates';
 
 const WORKSPACE_TABS: readonly WorkspaceTab[] = ['tasks', 'team', 'office'];
 const MAX_IMPORT_BYTES = 256 * 1024;
-const MAX_AGENT_NAME_LEN = 120;
-const MAX_MODEL_ID_LEN = 200;
 const BACKSTORY_PREVIEW_THRESHOLD = 80;
 const TICK_INTERVAL_MS = 5000;
 const MIN_PANEL_WIDTH = 380;
@@ -38,19 +31,8 @@ const MAX_PANEL_WIDTH = 1100;
 const PANEL_VIEWPORT_MARGIN = 180;
 const PANEL_RESIZE_STEP = 40;
 const PANEL_WIDTH_KEY = 'land-panel-width';
-const HEX_COLOR_RE = /^#[0-9a-f]{6}$/i;
 
 const EXECUTOR_SET: ReadonlySet<string> = new Set(EXECUTOR_IDS);
-const VALID_ROLES: ReadonlySet<string> = new Set(Object.keys(ROLE_LABEL));
-const VALID_ACCESSORIES: ReadonlySet<string> = new Set([
-  'none',
-  'glasses',
-  'headphones',
-  'scarf',
-  'cap',
-  'badge',
-]);
-const MCP_SET: ReadonlySet<string> = new Set(MCP_IDS);
 
 const ACTIVITY_LABEL: Record<Activity, string> = {
   think: 'думает',
@@ -77,16 +59,13 @@ const DRAWER_META: Record<DrawerTab, { title: string; wide: boolean }> = {
 };
 
 const FOCUSABLE_SELECTOR =
-  'a[href], button:not([disabled]), input:not([type="hidden"]):not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+  'a[href], button:not([disabled]), input:not([type="hidden"]):not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])';
 
 const isWorkspaceTab = (tab: Tab): tab is WorkspaceTab =>
   tab === 'tasks' || tab === 'team' || tab === 'office';
 
 const isDrawerTab = (tab: Tab): tab is DrawerTab =>
   tab === 'settings' || tab === 'dns' || tab === 'updates';
-
-const isPlainObject = (value: unknown): value is Record<string, unknown> =>
-  typeof value === 'object' && value !== null && !Array.isArray(value);
 
 const sourceLabel = (source: Source): string => {
   if (source === 'demo') return 'Демо';
@@ -111,72 +90,6 @@ const sanitizeFileName = (name: string): string => {
   const cleaned = name.toLowerCase().replace(/[^a-z0-9а-яё_-]/gi, '_');
   return `agent-${cleaned || 'profile'}.json`;
 };
-
-function parseImportedAppearance(raw: unknown): Appearance {
-  if (!isPlainObject(raw)) {
-    return { outfit: '#1d6346', accessory: 'none' };
-  }
-  const outfit =
-    typeof raw.outfit === 'string' && HEX_COLOR_RE.test(raw.outfit) ? raw.outfit : '#1d6346';
-  const accessory =
-    typeof raw.accessory === 'string' && VALID_ACCESSORIES.has(raw.accessory)
-      ? (raw.accessory as Appearance['accessory'])
-      : 'none';
-  return { outfit, accessory };
-}
-
-function parseAgentImport(raw: unknown): { draft?: AgentProfileDraft; error?: string } {
-  if (!isPlainObject(raw)) {
-    return { error: 'Файл должен содержать JSON-объект профиля сотрудника' };
-  }
-
-  const name = typeof raw.name === 'string' ? raw.name.trim() : '';
-  if (!name || name.length > MAX_AGENT_NAME_LEN) {
-    return { error: 'Укажите корректное имя сотрудника' };
-  }
-
-  if (typeof raw.executor !== 'string' || !EXECUTOR_SET.has(raw.executor)) {
-    return { error: `Укажите поддерживаемого провайдера: ${providersHint()}` };
-  }
-
-  if (typeof raw.role !== 'string' || !VALID_ROLES.has(raw.role)) {
-    return { error: 'Указана недопустимая роль сотрудника' };
-  }
-
-  const model = typeof raw.model === 'string' ? raw.model.trim() : '';
-  if (!model || model.length > MAX_MODEL_ID_LEN) {
-    return { error: 'Укажите корректное название модели' };
-  }
-
-  const mcp: McpId[] = Array.isArray(raw.mcp)
-    ? raw.mcp.filter((item): item is McpId => typeof item === 'string' && MCP_SET.has(item))
-    : [];
-
-  const advanced = isPlainObject(raw.advanced)
-    ? (structuredClone(raw.advanced) as unknown as AgentProfileDraft['advanced'])
-    : structuredClone(DEFAULT_ADVANCED);
-
-  const draft: AgentProfileDraft = {
-    name,
-    role: raw.role as AgentRoleId,
-    ...(typeof raw.roleTitle === 'string' && raw.roleTitle.trim()
-      ? { roleTitle: raw.roleTitle.trim() }
-      : {}),
-    goal: typeof raw.goal === 'string' ? raw.goal : '',
-    backstory: typeof raw.backstory === 'string' ? raw.backstory : '',
-    expectedOutputFormat:
-      typeof raw.expectedOutputFormat === 'string' ? raw.expectedOutputFormat : '',
-    executor: raw.executor as Executor,
-    model,
-    ...(typeof raw.effort === 'string' && raw.effort.trim() ? { effort: raw.effort.trim() } : {}),
-    access: raw.access === 'write' ? 'write' : 'read',
-    appearance: parseImportedAppearance(raw.appearance),
-    mcp,
-    advanced,
-  };
-
-  return { draft };
-}
 
 function renderAgentStatusBadge(agentId: string, states: Map<string, AgentState>): string {
   const active = states.get(agentId);
@@ -1089,11 +1002,12 @@ export class Sidebar {
       return;
     }
 
-    const { draft, error } = parseAgentImport(parsed);
-    if (!draft) {
-      showToast(error ?? 'Некорректный формат профиля сотрудника', 'bad');
+    const imported = parseAgentDraftImport(parsed);
+    if (!imported.ok) {
+      showToast(imported.error, 'bad');
       return;
     }
+    const { draft } = imported;
 
     const requestId = randomId('req');
     if (!this.send || !this.send({ type: 'agents.import', agent: draft, requestId })) {
