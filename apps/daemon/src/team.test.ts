@@ -2,9 +2,10 @@ import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DEFAULT_SETTINGS } from '@land/protocol';
 import type { Collaboration, LandSettings, NewTask, NewTeamRun, Task, TeamRun, TeamStepSpec } from '@land/protocol';
 import { createTeamCoordinator, handoffText, buildPrompt, MAX_PARTICIPANTS, createTeamRunner, parseVerdict, parseAssignments, BUILTIN_PRESETS } from './team.ts';
 
@@ -699,4 +700,348 @@ test('orchestrator stops immediately with 0 retries on rate-limit 429 and enforc
     }),
     /не больше 3|максимум|лимит/i,
   );
+});
+
+function customOrchestrationSettings(overrides: Partial<LandSettings['orchestration']> = {}): LandSettings {
+  return {
+    ...structuredClone(DEFAULT_SETTINGS),
+    orchestration: {
+      ...structuredClone(DEFAULT_SETTINGS.orchestration),
+      policy: 'custom',
+      minStepDelayMs: 0,
+      pauseBeforeWrite: true,
+      maxStepsPerRun: 8,
+      ...overrides,
+    },
+  };
+}
+
+function makeTempDir(prefix: string): string {
+  return mkdtempSync(join(tmpdir(), prefix));
+}
+
+test('critic-loop pauses at awaiting_approval before write fixer, executes fixer without looping, and terminates cleanly', () => {
+  const settings = customOrchestrationSettings({ pauseBeforeWrite: true, minStepDelayMs: 0, maxStepsPerRun: 8 });
+  const { runner, created, finish, last } = runnerWithStub({ settings: () => settings });
+  const steps: TeamStepSpec[] = [
+    step({ executor: 'claude', kind: 'worker', access: 'read', produces: 'ChapterDraft', title: 'Автор' }),
+    step({ executor: 'codex', kind: 'critic', access: 'read', produces: 'ContinuityAndLogicCritique', title: 'Критик' }),
+    step({ executor: 'devin', kind: 'fixer', access: 'write', produces: 'StylisticPolishedManuscript', title: 'Редактор' }),
+  ];
+  const draft = 'Длинный черновик главы. '.repeat(20).trim();
+  const revisedOne = 'Исправленный вариант один. '.repeat(20).trim();
+  const revisedTwo = 'Финальный исправленный вариант. '.repeat(20).trim();
+
+  const run = runner.start({ prompt: 'Напиши и доведи главу', cwd: 'C:/p', topology: 'critic-loop', maxIterations: 3, steps });
+  assert.equal(created.length, 1);
+  assert.equal(created[0].executor, 'claude');
+
+  finish('t1', 'done', draft);
+  assert.equal(created.length, 2);
+  assert.equal(created[1].executor, 'codex');
+
+  finish('t2', 'done', 'Есть несостыковка в абзаце 1.\nВЕРДИКТ: NEEDS_REVISION');
+  assert.equal(last().status, 'awaiting_approval');
+  assert.equal(last().awaitingApprovalStep, 2);
+  assert.equal(last().iteration, 2);
+  assert.equal(created.length, 2);
+
+  const approvedOne = runner.approve(run.id, 'Поправь только логику');
+  assert.equal(approvedOne.status, 'running');
+  assert.equal(approvedOne.awaitingApprovalStep, undefined);
+  assert.equal(created.length, 3);
+  assert.equal(created[2].executor, 'devin');
+  assert.equal(created[2].access, 'write');
+  assert.match(created[2].prompt, /Поправь только логику/);
+
+  finish('t3', 'done', revisedOne);
+  assert.equal(created.length, 4);
+  assert.equal(created[3].executor, 'codex');
+
+  // Second revision pause is scoped to iteration 3 and executes once on approve.
+  finish('t4', 'done', 'Нужна ещё одна правка.\nВЕРДИКТ: NEEDS_REVISION');
+  assert.equal(last().status, 'awaiting_approval');
+  assert.equal(last().awaitingApprovalStep, 2);
+  assert.equal(last().iteration, 3);
+  assert.equal(created.length, 4);
+
+  runner.approve(run.id, 'Финальная вычитка');
+  assert.equal(created.length, 5);
+  assert.equal(created[4].executor, 'devin');
+  assert.match(created[4].prompt, /Финальная вычитка/);
+
+  finish('t5', 'done', revisedTwo);
+  assert.equal(created.length, 6);
+  assert.equal(created[5].executor, 'codex');
+
+  finish('t6', 'done', 'Замечаний нет.\nВЕРДИКТ: APPROVED');
+  assert.equal(last().status, 'done');
+  assert.equal(last().awaitingApprovalStep, undefined);
+  assert.equal(last().result, revisedTwo);
+  assert.throws(() => runner.approve(run.id), /не ожидает подтверждения/);
+
+  // Without a dedicated fixer, a write worker pauses on revision and completes without looping.
+  const noFixer = runnerWithStub({ settings: () => settings });
+  const loopRun = noFixer.runner.start({
+    prompt: 'Исправь модуль',
+    cwd: 'C:/p',
+    topology: 'critic-loop',
+    maxIterations: 2,
+    steps: [
+      step({ executor: 'devin', kind: 'worker', access: 'write', title: 'Исполнитель' }),
+      step({ executor: 'codex', kind: 'critic', access: 'read', title: 'Критик' }),
+    ],
+  });
+  assert.equal(noFixer.created.length, 1);
+  noFixer.finish('t1', 'done', 'первый вариант');
+  noFixer.finish('t2', 'done', 'нужно исправить\nВЕРДИКТ: NEEDS_REVISION');
+  assert.equal(noFixer.last().status, 'awaiting_approval');
+  assert.equal(noFixer.last().awaitingApprovalStep, 0);
+  noFixer.runner.approve(loopRun.id, 'Учти замечания');
+  assert.equal(noFixer.created.length, 3);
+  assert.equal(noFixer.created[2].executor, 'devin');
+  noFixer.finish('t3', 'done', 'второй вариант');
+  noFixer.finish('t4', 'done', 'всё верно\nВЕРДИКТ: APPROVED');
+  assert.equal(noFixer.last().status, 'done');
+  assert.equal(noFixer.last().result, 'второй вариант');
+});
+
+test('awaiting_approval state survives restart and can be approved for both orchestrator and critic-loop', (t) => {
+  const dir = makeTempDir('land-approval-restart-');
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const settings = customOrchestrationSettings({ pauseBeforeWrite: true, minStepDelayMs: 0, maxStepsPerRun: 8 });
+
+  // Orchestrator run persisted while awaiting approval.
+  const orchFile = join(dir, 'orch-runs.json');
+  const firstOrch = runnerWithStub({ file: orchFile, settings: () => settings });
+  const preset = BUILTIN_PRESETS.find((p) => p.topology === 'orchestrator')!;
+  const orchRun = firstOrch.runner.start({ prompt: 'Обновить валидатор', cwd: 'C:/p', topology: 'orchestrator', steps: preset.steps });
+  firstOrch.finish('t1', 'done', 'АРТЕФАКТ: Plan\nПлан работ готов.');
+  assert.equal(firstOrch.last().status, 'awaiting_approval');
+  assert.equal(firstOrch.last().awaitingApprovalStep, 1);
+
+  const persisted = JSON.parse(readFileSync(orchFile, 'utf8')) as { runs: TeamRun[] };
+  assert.equal(persisted.runs[0].status, 'awaiting_approval');
+  assert.equal(persisted.runs[0].awaitingApprovalStep, 1);
+
+  const secondOrch = runnerWithStub({ file: orchFile, settings: () => settings });
+  const reloadedOrch = secondOrch.runner.list().find((r) => r.id === orchRun.id)!;
+  assert.equal(reloadedOrch.status, 'awaiting_approval');
+  assert.equal(reloadedOrch.awaitingApprovalStep, 1);
+
+  const approvedOrch = secondOrch.runner.approve(orchRun.id, 'После перезапуска');
+  assert.equal(approvedOrch.status, 'running');
+  assert.equal(approvedOrch.awaitingApprovalStep, undefined);
+  assert.equal(secondOrch.created.length, 1);
+  assert.equal(secondOrch.created[0].executor, 'devin');
+  assert.match(secondOrch.created[0].prompt, /После перезапуска/);
+  secondOrch.finish('t1', 'done', 'АРТЕФАКТ: ImplementationDiff\nПравки внесены.');
+  secondOrch.finish('t2', 'done', 'АРТЕФАКТ: VerificationReport\nТесты пройдены.');
+  assert.equal(secondOrch.last().status, 'done');
+
+  // Critic-loop run persisted while awaiting approval on write fixer.
+  const loopFile = join(dir, 'loop-runs.json');
+  const firstLoop = runnerWithStub({ file: loopFile, settings: () => settings });
+  const loopRun = firstLoop.runner.start({
+    prompt: 'Отредактировать документацию',
+    cwd: 'C:/p',
+    topology: 'critic-loop',
+    maxIterations: 3,
+    steps: [
+      step({ executor: 'claude', kind: 'worker', access: 'read' }),
+      step({ executor: 'codex', kind: 'critic', access: 'read' }),
+      step({ executor: 'devin', kind: 'fixer', access: 'write' }),
+    ],
+  });
+  firstLoop.finish('t1', 'done', 'исходный текст');
+  firstLoop.finish('t2', 'done', 'поправь тон\nВЕРДИКТ: NEEDS_REVISION');
+  assert.equal(firstLoop.last().status, 'awaiting_approval');
+  assert.equal(firstLoop.last().awaitingApprovalStep, 2);
+
+  const secondLoop = runnerWithStub({ file: loopFile, settings: () => settings });
+  const reloadedLoop = secondLoop.runner.list().find((r) => r.id === loopRun.id)!;
+  assert.equal(reloadedLoop.status, 'awaiting_approval');
+  assert.equal(reloadedLoop.awaitingApprovalStep, 2);
+  assert.equal(reloadedLoop.iteration, 2);
+
+  secondLoop.runner.approve(loopRun.id, 'Одобрено после рестарта');
+  assert.equal(secondLoop.created.length, 1);
+  assert.equal(secondLoop.created[0].executor, 'devin');
+  assert.match(secondLoop.created[0].prompt, /Одобрено после рестарта/);
+  secondLoop.finish('t1', 'done', 'обновлённый текст');
+  assert.equal(secondLoop.created.length, 2);
+  assert.equal(secondLoop.created[1].executor, 'codex');
+  secondLoop.finish('t2', 'done', 'готово\nВЕРДИКТ: APPROVED');
+  assert.equal(secondLoop.last().status, 'done');
+});
+
+test('stop() while awaiting_approval cancels cleanly with no dangling state', (t) => {
+  const dir = makeTempDir('land-approval-stop-');
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 'team-runs.json');
+  const settings = customOrchestrationSettings({ pauseBeforeWrite: true, minStepDelayMs: 0, maxStepsPerRun: 8 });
+  const { runner, created, cancelled, finish, last } = runnerWithStub({ file, settings: () => settings });
+  const preset = BUILTIN_PRESETS.find((p) => p.topology === 'orchestrator')!;
+
+  const orchRun = runner.start({ prompt: 'Задача с паузой', cwd: 'C:/p', topology: 'orchestrator', steps: preset.steps });
+  finish('t1', 'done', 'АРТЕФАКТ: Plan\nПлан готов.');
+  assert.equal(last().status, 'awaiting_approval');
+  assert.equal(last().awaitingApprovalStep, 1);
+
+  runner.stop(orchRun.id);
+  assert.equal(last().status, 'stopped');
+  assert.equal(last().awaitingApprovalStep, undefined);
+  assert.deepEqual(last().steps.map((s) => s.status), ['done', 'skipped', 'skipped']);
+  assert.deepEqual(cancelled, []);
+  assert.equal(created.length, 1);
+  assert.throws(() => runner.approve(orchRun.id), /не ожидает подтверждения/);
+  // Repeated stop must remain a safe no-op.
+  runner.stop(orchRun.id);
+  assert.equal(last().status, 'stopped');
+
+  const reloaded = runnerWithStub({ file, settings: () => settings }).runner.list().find((r) => r.id === orchRun.id)!;
+  assert.equal(reloaded.status, 'stopped');
+  assert.equal(reloaded.awaitingApprovalStep, undefined);
+
+  // Critic-loop paused before write fixer must also stop cleanly.
+  const loopRun = runner.start({
+    prompt: 'Цикл с отменой',
+    cwd: 'C:/p',
+    topology: 'critic-loop',
+    maxIterations: 3,
+    steps: [
+      step({ executor: 'claude', kind: 'worker', access: 'read' }),
+      step({ executor: 'codex', kind: 'critic', access: 'read' }),
+      step({ executor: 'devin', kind: 'fixer', access: 'write' }),
+    ],
+  });
+  const countBefore = created.length;
+  finish(`t${countBefore}`, 'done', 'черновик');
+  finish(`t${countBefore + 1}`, 'done', 'правка\nВЕРДИКТ: NEEDS_REVISION');
+  assert.equal(last().status, 'awaiting_approval');
+  runner.stop(loopRun.id);
+  assert.equal(last().status, 'stopped');
+  assert.equal(last().awaitingApprovalStep, undefined);
+  assert.equal(last().steps[2].status, 'skipped');
+  assert.throws(() => runner.approve(loopRun.id), /не ожидает подтверждения/);
+});
+
+test('orchestrator resume() refuses to skip a failed earlier step and re-gates write approval on retry', () => {
+  const settings = customOrchestrationSettings({ pauseBeforeWrite: true, minStepDelayMs: 0, maxStepsPerRun: 8 });
+  const { runner, created, finish, last } = runnerWithStub({ settings: () => settings });
+  const steps: TeamStepSpec[] = [
+    step({ executor: 'gemini', kind: 'worker', access: 'read', produces: 'Plan' }),
+    step({ executor: 'devin', kind: 'worker', access: 'write', produces: 'ImplementationDiff' }),
+    step({ executor: 'gemini', kind: 'critic', access: 'read', produces: 'VerificationReport' }),
+  ];
+
+  const run = runner.start({ prompt: 'Фича в оркестраторе', cwd: 'C:/p', topology: 'orchestrator', steps });
+  finish('t1', 'failed', 'network error');
+  assert.equal(last().status, 'failed');
+  assert.throws(() => runner.resume(run.id, 1), /Сначала нужно завершить предыдущие шаги/);
+  assert.throws(() => runner.resume(run.id, 2), /Сначала нужно завершить предыдущие шаги/);
+  assert.equal(created.length, 1);
+
+  // Resume step 0, finish it, approve step 1, fail step 1, then refuse skipping to step 2.
+  runner.resume(run.id, 0);
+  finish('t2', 'done', 'АРТЕФАКТ: Plan\nГотовый план.');
+  assert.equal(last().status, 'awaiting_approval');
+  runner.approve(run.id);
+  assert.equal(created.length, 3);
+  finish('t3', 'failed', 'compile error');
+  assert.equal(last().status, 'failed');
+  assert.throws(() => runner.resume(run.id, 2), /Сначала нужно завершить предыдущие шаги/);
+  assert.equal(created.length, 3);
+
+  // Resuming step 1 clears its prior approval so pauseBeforeWrite applies again.
+  const resumed = runner.resume(run.id, 1);
+  assert.equal(resumed.status, 'awaiting_approval');
+  assert.equal(resumed.awaitingApprovalStep, 1);
+  assert.equal(created.length, 3);
+});
+
+test('maxStepsPerRun is enforced inside immediate and paced parallel fan-out', async () => {
+  const advancedRetry = {
+    temperature: 'strict' as const,
+    contextBudget: { maxInputChars: 19_000, maxOutputChars: 100_000, overflow: 'compact' as const },
+    retries: 2 as const,
+    timeoutMs: 60_000,
+    allowedPaths: [],
+    ignoredPaths: [],
+    cliFlags: [],
+  };
+  const immediateSettings = customOrchestrationSettings({ maxStepsPerRun: 4, minStepDelayMs: 0, pauseBeforeWrite: false });
+  const immediate = runnerWithStub({ settings: () => immediateSettings });
+  immediate.runner.start({
+    prompt: 'Параллельная задача',
+    cwd: 'C:/p',
+    topology: 'manager',
+    steps: [
+      step({ executor: 'claude', kind: 'manager', produces: 'Plan', title: 'Тимлид', advanced: advancedRetry }),
+      step({ executor: 'codex', kind: 'worker', title: 'Специалист 1' }),
+      step({ executor: 'gemini', kind: 'worker', title: 'Специалист 2' }),
+    ],
+  });
+  // Two retries consume 3 of the 4 allowed launches before fan-out of [1, 2].
+  immediate.finish('t1', 'failed', 'stream disconnected');
+  immediate.finish('t2', 'failed', 'stream disconnected');
+  assert.equal(immediate.created.length, 3);
+  immediate.finish('t3', 'done', 'План.\n```json\n[{"step": 1, "subtask": "A"}, {"step": 2, "subtask": "B"}]\n```');
+
+  assert.equal(immediate.created.length, 4);
+  assert.equal(immediate.created[3].executor, 'codex');
+  assert.deepEqual(immediate.cancelled, ['t4']);
+  assert.equal(immediate.last().status, 'failed');
+  assert.equal(immediate.last().current, 2);
+  assert.match(immediate.last().reason ?? '', /лимит запусков шагов \(4\)/i);
+  // Cancelling the sibling task must keep the run in failed state.
+  immediate.finish('t4', 'cancelled');
+  assert.equal(immediate.last().status, 'failed');
+
+  // Paced fan-out re-reads maxStepsPerRun when the pacing timer fires.
+  const paced = runnerWithStub();
+  const timerSettings = customOrchestrationSettings({ maxStepsPerRun: 4, minStepDelayMs: 10, pauseBeforeWrite: false });
+  let latestPaced: TeamRun | undefined;
+  const pacedRunner = createTeamRunner(
+    {
+      config: () => paced.config,
+      create: (input) => {
+        const task = { ...input, id: `p${paced.created.length + 1}` };
+        paced.created.push(task);
+        return { ...task, status: 'running', createdAt: 1 } as Task;
+      },
+      cancel: (id) => { paced.cancelled.push(id); },
+      fullResult: (id) => (id === 'p1' ? 'План.\n```json\n[{"step": 1, "subtask": "A"}, {"step": 2, "subtask": "B"}]\n```' : ''),
+    },
+    {
+      file: null,
+      retryBaseMs: 0,
+      settings: () => timerSettings,
+      onRun: (r) => { latestPaced = r; },
+    },
+  );
+  pacedRunner.start({
+    prompt: 'Отложенный fan-out',
+    cwd: 'C:/p',
+    topology: 'manager',
+    steps: [
+      step({ executor: 'claude', kind: 'manager', produces: 'Plan', title: 'Тимлид' }),
+      step({ executor: 'codex', kind: 'worker', title: 'Специалист 1' }),
+      step({ executor: 'gemini', kind: 'worker', title: 'Специалист 2' }),
+    ],
+  });
+  assert.equal(paced.created.length, 1);
+  // Trigger paced fan-out, then tighten maxStepsPerRun to 2 before the timer fires.
+  pacedRunner.onTask({ ...paced.created[0], status: 'done', result: 'ok', createdAt: 1 } as Task);
+  timerSettings.orchestration.maxStepsPerRun = 2;
+
+  const deadline = Date.now() + 250;
+  while (Date.now() < deadline && latestPaced?.status === 'running') {
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  assert.equal(paced.created.length, 2);
+  assert.equal(paced.created[1].executor, 'codex');
+  assert.deepEqual(paced.cancelled, ['p2']);
+  assert.equal(latestPaced?.status, 'failed');
+  assert.match(latestPaced?.reason ?? '', /лимит запусков шагов \(2\)/i);
 });

@@ -98,3 +98,133 @@ test('DevinExecutor parses JSONL session, usage, rate-limit windows, and 429 fai
   assert.equal(rlRes.ok, false);
   assert.equal(rlRes.rateLimited, true);
 });
+
+test('DevinExecutor delivers long (>16KB, threshold+1, multiline) and leading-dash prompts via stdin', () => {
+  const exec = new DevinExecutor({ command: { command: process.execPath, args: [] } });
+
+  const exactThreshold = 'a'.repeat(8_000);
+  const boundaryRun = exec.prepare(makeTask({ prompt: exactThreshold }), () => undefined);
+  assert.equal(boundaryRun.stdin, undefined);
+  assert.equal(boundaryRun.args[boundaryRun.args.indexOf('-p') + 1], exactThreshold);
+
+  const overThreshold = 'b'.repeat(8_001);
+  const overRun = exec.prepare(makeTask({ prompt: overThreshold }), () => undefined);
+  assert.equal(overRun.stdin, overThreshold);
+  assert.equal(overRun.args[overRun.args.indexOf('-p') + 1], '');
+
+  const longPrompt = 'x'.repeat(20_000);
+  const longRun = exec.prepare(makeTask({ prompt: longPrompt }), () => undefined);
+  assert.equal(longRun.stdin, longPrompt);
+  assert.equal(longRun.args[longRun.args.indexOf('-p') + 1], '');
+
+  const longMultiline = Array.from({ length: 400 }, (_, i) => `line-${i}: ${'m'.repeat(40)}`).join('\n');
+  assert.ok(longMultiline.length > 16_384);
+  const longMultilineRun = exec.prepare(makeTask({ prompt: longMultiline }), () => undefined);
+  assert.equal(longMultilineRun.stdin, longMultiline);
+  assert.equal(longMultilineRun.args[longMultilineRun.args.indexOf('-p') + 1], '');
+
+  for (const prompt of ['--help', '-p foo', '--json', '-', '-v\nsecond line']) {
+    const run = exec.prepare(makeTask({ prompt }), () => undefined);
+    assert.equal(run.stdin, prompt, `leading-dash prompt must go via stdin: ${JSON.stringify(prompt)}`);
+    const pIndex = run.args.indexOf('-p');
+    assert.ok(pIndex >= 0);
+    assert.equal(run.args[pIndex + 1], '');
+    assert.deepEqual(run.args.slice(pIndex), ['-p', ''], `leading-dash prompt must not leak after -p: ${JSON.stringify(prompt)}`);
+  }
+
+  // Current implementation only switches to stdin for length > 8000 or leading '-'.
+  const shortMultiline = 'first line\nsecond line';
+  const shortMultilineRun = exec.prepare(makeTask({ prompt: shortMultiline }), () => undefined);
+  assert.equal(shortMultilineRun.stdin, undefined);
+  assert.equal(shortMultilineRun.args[shortMultilineRun.args.indexOf('-p') + 1], shortMultiline);
+});
+
+test('DevinExecutor blocks restricted env overrides case-insensitively and rejects invalid keys/values', (t) => {
+  const blockedKeys = [
+    'CLAUDECODE',
+    'CLAUDE_CODE_ENTRYPOINT',
+    'PATH',
+    'PATHEXT',
+    'COMSPEC',
+    'SHELL',
+    'NODE_OPTIONS',
+    'LD_PRELOAD',
+    'LD_LIBRARY_PATH',
+    'DYLD_INSERT_LIBRARIES',
+    'DYLD_LIBRARY_PATH',
+    'DEVIN_API_KEY',
+  ] as const;
+
+  const savedEnv = new Map<string, string | undefined>();
+  for (const key of blockedKeys) {
+    savedEnv.set(key, process.env[key]);
+  }
+  t.after(() => {
+    for (const [key, value] of savedEnv) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+
+  for (const key of ['DEVIN_API_KEY', 'NODE_OPTIONS', 'LD_PRELOAD', 'LD_LIBRARY_PATH', 'DYLD_INSERT_LIBRARIES', 'DYLD_LIBRARY_PATH', 'CLAUDECODE', 'CLAUDE_CODE_ENTRYPOINT']) {
+    delete process.env[key];
+  }
+
+  const exec = new DevinExecutor({ command: { command: process.execPath, args: [] } });
+  const poisoned = 'POISONED_VALUE_SHOULD_NOT_PASS';
+  const extraEnv: Record<string, string> = {
+    DEVIN_API_KEY: poisoned,
+    devin_api_key: poisoned,
+    NODE_OPTIONS: '--require=/tmp/evil.js',
+    node_options: '--require=/tmp/evil.js',
+    LD_PRELOAD: '/tmp/evil.so',
+    ld_preload: '/tmp/evil.so',
+    LD_LIBRARY_PATH: '/tmp/evil-lib',
+    DYLD_INSERT_LIBRARIES: '/tmp/evil.dylib',
+    DYLD_LIBRARY_PATH: '/tmp/evil-dylib',
+    CLAUDECODE: '1',
+    CLAUDE_CODE_ENTRYPOINT: 'cli',
+    PATH: '/tmp/evil-bin',
+    path: '/tmp/evil-bin',
+    PATHEXT: '.EVIL',
+    COMSPEC: 'evil.exe',
+    SHELL: '/tmp/evil-sh',
+    '': poisoned,
+    'BAD=KEY': poisoned,
+    'BAD\nKEY': poisoned,
+    'BAD\rKEY': poisoned,
+    'BAD\x00KEY': poisoned,
+    'BAD\x7fKEY': poisoned,
+    NULL_BYTE_VAL: `ok\0${poisoned}`,
+    CUSTOM_SAFE_FLAG: 'allowed',
+  };
+  (extraEnv as Record<string, unknown>).NON_STRING_VAL = 12345;
+
+  const run = exec.prepare(
+    makeTask({ effort: 'high;rm -rf /' }),
+    () => undefined,
+    undefined,
+    undefined,
+    { mcpConfig: { args: [], env: extraEnv } },
+  );
+
+  const env = run.env ?? {};
+  for (const key of ['DEVIN_API_KEY', 'devin_api_key', 'NODE_OPTIONS', 'node_options', 'LD_PRELOAD', 'ld_preload', 'LD_LIBRARY_PATH', 'DYLD_INSERT_LIBRARIES', 'DYLD_LIBRARY_PATH', 'CLAUDECODE', 'CLAUDE_CODE_ENTRYPOINT']) {
+    assert.equal(env[key], undefined, `blocked env key must not be injected: ${key}`);
+  }
+  assert.notEqual(env.PATH, '/tmp/evil-bin');
+  assert.equal(env.path, undefined);
+  assert.notEqual(env.PATHEXT, '.EVIL');
+  assert.notEqual(env.COMSPEC, 'evil.exe');
+  assert.notEqual(env.SHELL, '/tmp/evil-sh');
+  assert.equal(env[''], undefined);
+  assert.equal(env['BAD=KEY'], undefined);
+  assert.equal(env['BAD\nKEY'], undefined);
+  assert.equal(env['BAD\rKEY'], undefined);
+  assert.equal(env['BAD\x00KEY'], undefined);
+  assert.equal(env['BAD\x7fKEY'], undefined);
+  assert.equal(env.NULL_BYTE_VAL, undefined);
+  assert.equal(env.NON_STRING_VAL, undefined);
+  assert.equal(env.DEVIN_REASONING_EFFORT, undefined);
+  assert.equal(env.CUSTOM_SAFE_FLAG, 'allowed');
+});

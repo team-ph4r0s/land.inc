@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
-import { ModelCatalogService, codexModels, geminiModels, ollamaModels } from './model-catalog.ts';
+import { ModelCatalogService, codexModels, geminiModels, ollamaModels, readBoundedText, validateOllamaBaseUrl } from './model-catalog.ts';
 
 async function waitForFile(path: string, timeoutMs = 5_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
@@ -324,4 +324,130 @@ test('rescan uses monotonic generation so an older slower scan never overwrites 
   assert.ok(!staleResult.models.some((entry) => entry.id === 'stale-model'));
   assert.ok(service.get().models.some((entry) => entry.id === 'fresh-model'));
   assert.ok(!service.get().models.some((entry) => entry.id === 'stale-model'));
+});
+
+test('validateOllamaBaseUrl enforces SSRF blocklist across metadata, link-local, unspecified, scheme, and credential vectors', () => {
+  const rejected = [
+    'not-a-url',
+    'http://',
+    'http://:11434',
+    'file:///etc/passwd',
+    'ftp://127.0.0.1:11434',
+    'gopher://127.0.0.1:11434',
+    'javascript:alert(1)',
+    'data:text/plain,hello',
+    'ws://127.0.0.1:11434',
+    'http://user:pass@127.0.0.1:11434',
+    'http://user@127.0.0.1:11434',
+    'http://:pass@127.0.0.1:11434',
+    'http://127.0.0.1:11434?query=1',
+    'http://127.0.0.1:11434#fragment',
+    'http://169.254.169.254',
+    'http://169.254.169.254/latest/meta-data/',
+    'http://169.254.0.1',
+    'http://2852039166',
+    'http://0xa9fea9fe',
+    'http://metadata.google.internal',
+    'http://compute.metadata.google.internal',
+    'http://metadata.google.internal.',
+    'http://metadata.azure.internal',
+    'http://metadata.goog',
+    'http://100.100.100.200',
+    'http://[fd00:ec2::254]',
+    'http://[::ffff:169.254.169.254]',
+    'http://[::ffff:a9fe:a9fe]',
+    'http://[::ffff:0.0.0.0]',
+    'http://0.0.0.0:11434',
+    'http://0:11434',
+    'http://[::]:11434',
+    'http://[0:0:0:0:0:0:0:0]:11434',
+    'http://[fe80::1]:11434',
+    'http://[febf::1]:11434',
+    'http://[fe80::1%25eth0]:11434',
+  ];
+  for (const raw of rejected) {
+    const res = validateOllamaBaseUrl(raw);
+    assert.equal(res.url, undefined, `expected ${raw} to be rejected`);
+    assert.ok(res.note && res.note.length > 0, `expected rejection note for ${raw}`);
+  }
+
+  assert.equal(validateOllamaBaseUrl(undefined).url, 'http://127.0.0.1:11434/api/tags');
+  assert.equal(validateOllamaBaseUrl('   ').url, 'http://127.0.0.1:11434/api/tags');
+  assert.equal(validateOllamaBaseUrl('http://127.0.0.1:11434///').url, 'http://127.0.0.1:11434/api/tags');
+  assert.equal(validateOllamaBaseUrl('http://localhost:11434/ollama/').url, 'http://localhost:11434/ollama/api/tags');
+  assert.equal(validateOllamaBaseUrl('http://[::1]:11434').url, 'http://[::1]:11434/api/tags');
+});
+
+test('readBoundedText enforces byte cap, cancels oversized streams, and handles null body and multi-byte UTF-8', async () => {
+  const exact = await readBoundedText(new Response('12345'), 5);
+  assert.equal(exact, '12345');
+
+  const overByOne = await readBoundedText(new Response('123456'), 5);
+  assert.equal(overByOne, null);
+
+  // Multi-byte UTF-8: 4 Cyrillic chars = 8 bytes (string length is 4).
+  const multibyte = '\u044f\u044f\u044f\u044f';
+  assert.equal(Buffer.byteLength(multibyte, 'utf8'), 8);
+  assert.equal(await readBoundedText(new Response(multibyte), 8), multibyte);
+  assert.equal(await readBoundedText(new Response(multibyte), 7), null);
+
+  // Multi-chunk stream crossing limit must cancel and stop pulling subsequent chunks.
+  let pulledChunks = 0;
+  let cancelled = false;
+  const encoder = new TextEncoder();
+  const stream = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      pulledChunks += 1;
+      controller.enqueue(encoder.encode('1234'));
+      if (pulledChunks >= 5) controller.close();
+    },
+    cancel() {
+      cancelled = true;
+    },
+  });
+  const streamedResult = await readBoundedText(new Response(stream), 10);
+  assert.equal(streamedResult, null);
+  assert.equal(cancelled, true);
+  assert.ok(pulledChunks <= 3, `expected early abort, pulled ${pulledChunks} chunks`);
+
+  // Null body fallback checks UTF-8 byte length.
+  const fakeNullBody = (text: string) => ({
+    body: null,
+    text: async () => text,
+  }) as unknown as Response;
+  assert.equal(await readBoundedText(fakeNullBody(multibyte), 8), multibyte);
+  assert.equal(await readBoundedText(fakeNullBody(multibyte), 7), null);
+});
+
+test('ollamaModels rejects chunked responses exceeding 2 MiB without content-length header', async (t) => {
+  const server = createServer((req, res) => {
+    if (req.url === '/chunked-overflow/api/tags') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      const chunk = Buffer.alloc(64 * 1024, 0x61);
+      // Stream 33 * 64 KiB = 2 MiB + 64 KiB without Content-Length, respecting backpressure.
+      let sent = 0;
+      const push = () => {
+        while (sent < 33 && !res.destroyed) {
+          sent += 1;
+          if (!res.write(chunk)) {
+            res.once('drain', push);
+            return;
+          }
+        }
+        if (!res.destroyed) res.end();
+      };
+      push();
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+  const result = await ollamaModels(`${base}/chunked-overflow`, 2_000);
+  assert.deepEqual(result.models, []);
+  assert.match(result.note ?? '', /допустимый размер/);
 });

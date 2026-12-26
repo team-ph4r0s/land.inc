@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node
 import { homedir, tmpdir } from 'node:os';
 import { join, parse, win32 } from 'node:path';
 import { test } from 'node:test';
-import { isForbiddenPath, sanitizeWorkspacePath } from './workspace-path.ts';
+import { isForbiddenPath, isUncOrDevicePath, sanitizeWorkspacePath } from './workspace-path.ts';
 
 function makeTempDir(t: { after: (fn: () => void) => void }, prefix = 'land-ws-'): string {
   const dir = mkdtempSync(join(tmpdir(), prefix));
@@ -216,4 +216,64 @@ test('isForbiddenPath rejects direct .env targets while allowing workspace dirs 
   if (tryCreateSymlink(join(workspace, '.env'), linkPath, 'file')) {
     assert.equal(isForbiddenPath(linkPath), true);
   }
+});
+
+test('sanitizeWorkspacePath rejects .env secret targets and symlinks to them while allowing templates', (t) => {
+  const workspace = makeTempDir(t);
+  const envFile = join(workspace, '.env');
+  writeFileSync(envFile, 'PLACEHOLDER=1\n');
+
+  for (const name of ['.env', '.ENV', '.env.local', '.env.production', '.env.development.local']) {
+    assert.throws(
+      () => sanitizeWorkspacePath(join(workspace, name), workspace),
+      /\.env/,
+      `expected sanitizeWorkspacePath to reject ${name}`,
+    );
+    assert.throws(
+      () => sanitizeWorkspacePath(join(workspace, name, 'nested', 'file.txt'), workspace),
+      /\.env/,
+      `expected sanitizeWorkspacePath to reject ${name}/nested/file.txt`,
+    );
+  }
+
+  for (const name of ['.env.example', '.env.EXAMPLE', '.env.sample', '.env.template', '.env.dist', '.env-template', '.environment']) {
+    const candidate = join(workspace, name);
+    assert.equal(sanitizeWorkspacePath(candidate, workspace), candidate);
+  }
+
+  const linkPath = join(workspace, 'env-alias');
+  if (tryCreateSymlink(envFile, linkPath, 'file')) {
+    assert.throws(() => sanitizeWorkspacePath(linkPath, workspace), /\.env/);
+  }
+});
+
+test('sanitizeWorkspacePath rejects sibling prefix confusion and nested traversal', (t) => {
+  const base = makeTempDir(t);
+  const root = join(base, 'project');
+  const sibling = join(base, 'project-evil');
+  mkdirSync(join(root, 'src'), { recursive: true });
+  mkdirSync(sibling, { recursive: true });
+
+  assert.throws(() => sanitizeWorkspacePath(join(sibling, 'secret.txt'), root), /выходит/);
+  assert.throws(() => sanitizeWorkspacePath(`${root}/src/../../project-evil/secret.txt`, root), /выходит/);
+  assert.throws(() => sanitizeWorkspacePath(`${root}/src/../../../etc/passwd`, root), /выходит/);
+});
+
+test('isUncOrDevicePath flags UNC, device, and Win32 double-slash prefixes only', (t) => {
+  const workspace = makeTempDir(t);
+  const alwaysUncOrDevice = [
+    '\\\\server\\share\\file',
+    '\\\\?\\C:\\Windows\\System32',
+    '\\\\?\\UNC\\server\\share\\file',
+    '\\\\.\\pipe\\test',
+    '//?/C:/work/file',
+    '//./pipe/test',
+    '\\??\\C:\\work\\file',
+    '/??/C:/work/file',
+  ];
+  for (const candidate of alwaysUncOrDevice) {
+    assert.equal(isUncOrDevicePath(candidate), true, `expected UNC/device match for ${candidate}`);
+  }
+  assert.equal(isUncOrDevicePath('//server/share/file'), process.platform === 'win32');
+  assert.equal(isUncOrDevicePath(workspace), false);
 });

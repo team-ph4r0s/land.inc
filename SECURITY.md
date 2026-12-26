@@ -44,7 +44,7 @@
 ### 2. Авторизация API и WebSocket
 
 - Сессионный токен генерируется криптографически стойким генератором (`randomBytes`) и сравнивается за константное время через SHA-256 и `timingSafeEqual` (`apps/daemon/src/session-token.ts`).
-- Получение токена выполняется через `POST /api/token` с обязательным заголовком `X-Land-Client: 1` и проверкой `Origin` / `Sec-Fetch-Site` (выдача токена через `GET` отключена по умолчанию).
+- Получение токена выполняется через `POST /api/token` (а также совместимый маршрут `GET /token`) с обязательным заголовком `X-Land-Client: 1`, запретом `Sec-Fetch-Site: cross-site` и проверкой наличия доверенного `Origin` либо `Sec-Fetch-Site: same-origin` (`isTokenRequestAllowed` в `apps/daemon/src/main.ts`).
 - Передача токена при установке WebSocket-соединения выполняется через заголовок `Sec-WebSocket-Protocol` (`land.v1` и префикс `land-token.`), без помещения токена в query-строку URL.
 - Ответы с токенами отправляются с `Cache-Control: no-store`.
 
@@ -53,7 +53,7 @@
 В `apps/daemon/src/main.ts` применяются раздельные политики CSP:
 
 - **`API_CSP`** для API-ответов: `default-src 'none'; frame-ancestors 'none'`.
-- **`APP_CSP`** для статической сборки интерфейса: строгие правила `default-src 'self'`, `script-src 'self'`, `connect-src 'self' ws://127.0.0.1:* ws://localhost:*`, `frame-ancestors 'none'`, `base-uri 'self'`.
+- **`APP_CSP`** для статической сборки интерфейса: `default-src 'self'; connect-src 'self' ws://127.0.0.1:<port> ws://localhost:<port>; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; font-src 'self'; object-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'self'`.
 - Дополнительно выставляются заголовки `X-Content-Type-Options: nosniff` и `X-Frame-Options: DENY`.
 
 ### 4. Изоляция рабочих путей (`workspace-path.ts`)
@@ -100,6 +100,7 @@
 - Поддерживаемые провайдеры (Claude Code, Codex, Antigravity, Gemini CLI, Devin CLI, Ollama) вызываются **только через официальные локальные бинарные файлы** (или локальный Ollama HTTP).
 - `land.inc` **не извлекает, не копирует и не проксирует** потребительские OAuth-токены (`CLAUDE_CODE_OAUTH_TOKEN`, `oauth_creds.json`, `auth.json`, `credentials.toml`) и не обращается к недокументированным API биллинга вендоров.
 - Проверка авторизации Devin CLI проверяет только наличие непустого файла `credentials.toml` или переменной `DEVIN_API_KEY`, **не читая содержимое секрета**.
+- Проверка авторизации Gemini CLI (`apps/daemon/src/executors/gemini.ts`) использует только `stat` / `statSync` для проверки наличия непустых файлов `oauth_creds.json` и `google_accounts.json` (либо непустых переменных `GEMINI_API_KEY` / `GOOGLE_API_KEY`), **не читая содержимое файлов учётных данных**.
 - По умолчанию действуют ограничения: не более 1 активной задачи на провайдера, пауза между шагами конвейера (±15%), мгновенная остановка автоповторов и охлаждение при ответе `429`, а также обязательное подтверждение пользователя перед этапом с правом записи файлов.
 - Локальный журнал `usage.json` записывается атомарно с правами `0o600` и **никогда не сохраняет тексты промптов или ответов**.
 

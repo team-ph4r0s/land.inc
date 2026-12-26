@@ -243,7 +243,7 @@ function allowedHost(host: string | undefined): boolean {
  */
 function parseAllowedExtraOrigin(raw: string): string | null {
   const trimmed = raw.trim();
-  if (!trimmed || trimmed === '*') return null;
+  if (!trimmed || trimmed.includes('*')) return null;
   let parsed: URL;
   try {
     parsed = new URL(trimmed);
@@ -252,6 +252,7 @@ function parseAllowedExtraOrigin(raw: string): string | null {
   }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
   if (parsed.username || parsed.password) return null;
+  if (parsed.hostname.includes('*')) return null;
   if (trimmed.toLowerCase() !== parsed.origin) return null;
   return parsed.origin;
 }
@@ -516,8 +517,11 @@ const server = createServer((req, res) => {
       bodyBytes += Buffer.byteLength(buf);
       if (bodyBytes > MAX_HOOK_BODY_BYTES) {
         if (res.headersSent || res.writableEnded) return;
-        res.writeHead(413).end();
-        req.destroy();
+        chunks.length = 0;
+        req.pause();
+        res.writeHead(413, { connection: 'close' }).end(() => {
+          if (!req.destroyed) req.destroy();
+        });
         return;
       }
       chunks.push(buf);

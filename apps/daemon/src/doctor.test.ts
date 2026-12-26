@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { DEFAULT_SETTINGS, type Executor as ExecutorId, type LandSettings, type McpStatus, type ModelOption } from '@land/protocol';
 import { DoctorService, providerExecutors } from './doctor.ts';
+import { GeminiExecutor } from './executors/gemini.ts';
 import type { AuthCheckResult, Command, Executor, ExecutorStatus, PreparedRun } from './executors/types.ts';
 import type { McpService } from './mcp.ts';
 import type { ModelCatalogService } from './model-catalog.ts';
@@ -27,6 +28,7 @@ function createFakeCli(dir: string, filename: string, version: string): Command 
 function cloneSettings(overrides?: {
   antigravityPath?: string;
   ollamaBaseUrl?: string;
+  devinPath?: string;
 }): LandSettings {
   return {
     ...DEFAULT_SETTINGS,
@@ -42,6 +44,10 @@ function cloneSettings(overrides?: {
       ollama: {
         ...DEFAULT_SETTINGS.providers.ollama,
         ...(overrides?.ollamaBaseUrl !== undefined ? { baseUrl: overrides.ollamaBaseUrl } : {}),
+      },
+      devin: {
+        ...DEFAULT_SETTINGS.providers.devin,
+        ...(overrides?.devinPath !== undefined ? { pathOverride: overrides.devinPath } : {}),
       },
     },
   };
@@ -96,10 +102,12 @@ function createMockMcp(statuses: McpStatus[] = []): McpService {
   } as unknown as McpService;
 }
 
-test('providerExecutors returns all five executor IDs and forwards catalogNote', async (t) => {
+test('providerExecutors returns all six executor IDs and forwards catalogNote and devin pathOverride', async (t) => {
   const dir = createTempDir(t, 'land-doctor-exec-');
   const fakeAgy = createFakeCli(dir, 'agy.mjs', '1.4.2');
+  const fakeDevin = createFakeCli(dir, 'devin.mjs', '0.9.1');
   const agyPath = fakeAgy.args[0];
+  const devinPath = fakeDevin.args[0];
 
   let catalogNoteCalls = 0;
   const expectedNote = 'Каталог моделей временно недоступен';
@@ -115,6 +123,7 @@ test('providerExecutors returns all five executor IDs and forwards catalogNote',
   const settings = cloneSettings({
     antigravityPath: agyPath,
     ollamaBaseUrl: 'http://127.0.0.1:11434',
+    devinPath,
   });
 
   const executors = providerExecutors(() => settings, {
@@ -139,6 +148,15 @@ test('providerExecutors returns all five executor IDs and forwards catalogNote',
   const ollamaStatus = await ollama.statusAsync();
   assert.equal(ollamaStatus.available, true);
   assert.equal(ollamaFetchCalls, 1);
+
+  const devin = executors.find((item) => item.id === 'devin');
+  assert.ok(devin, 'devin executor must exist');
+  const devinCmd = devin.command();
+  assert.ok(devinCmd, 'devin command should resolve from pathOverride');
+  assert.ok(
+    devinCmd.command === devinPath || devinCmd.args.includes(devinPath),
+    'devin command should reference configured pathOverride',
+  );
 });
 
 test('DoctorService.providersAsync returns all 6 providers with auth, authDetail, and capabilities', async (t) => {
@@ -217,8 +235,17 @@ test('DoctorService.providersAsync returns all 6 providers with auth, authDetail
   assert.ok(ollama);
   assert.equal(ollama.available, true);
   assert.equal(ollama.auth, 'authenticated');
+  assert.equal(ollama.authMode, 'local');
   assert.equal(ollama.authDetail, 'Локальный сервер доступен');
   assert.deepEqual(ollama.capabilities, ['local-http']);
+
+  const devin = byId.get('devin');
+  assert.ok(devin);
+  assert.equal(devin.available, true);
+  assert.equal(devin.auth, 'authenticated');
+  assert.equal(devin.authMode, 'subscription-cli');
+  assert.equal(devin.authDetail, 'Локальный профиль Devin CLI');
+  assert.deepEqual(devin.capabilities, ['stream', 'resume', 'cli']);
 });
 
 test('DoctorService.providersAsync caches results until force is true and deduplicates concurrent calls', async (t) => {
@@ -355,7 +382,7 @@ test('DoctorService.providersAsync skips checkAuthAsync when a non-HTTP CLI is u
   const providers = await doctor.providersAsync();
   const byId = new Map(providers.map((item) => [item.executor, item]));
 
-  for (const id of ['claude', 'codex', 'antigravity', 'gemini'] as const) {
+  for (const id of ['claude', 'codex', 'antigravity', 'gemini', 'devin'] as const) {
     assert.equal(cliAuthCalls.get(id) ?? 0, 0, `${id} must skip checkAuthAsync when unavailable`);
     assert.equal(byId.get(id)?.available, false);
     assert.equal(byId.get(id)?.auth, undefined);
@@ -433,4 +460,255 @@ test('DoctorService.run passes Node >= 24.0, includes models and land-home fix k
   assert.equal(homeAfterFix?.fix, undefined);
 
   await assert.rejects(() => doctor.fix('nonexistent-fix'), /Неизвестное исправление/);
+});
+
+test('DoctorService.providers(true) clears providersPending, bumps epoch, and prevents stale async overwrite', async (t) => {
+  const dir = createTempDir(t, 'land-doctor-pending-');
+  const fakeCmd = createFakeCli(dir, 'cli.mjs', '1.0.0');
+
+  let syncAvailable = true;
+  let syncStatusCalls = 0;
+  let asyncCallIndex = 0;
+  const resolvers: Array<() => void> = [];
+
+  const executors: Executor[] = ALL_EXECUTORS.map((id) =>
+    createMockExecutor(id, {
+      command: () => (id === 'ollama' ? undefined : fakeCmd),
+      status: () => {
+        if (id === 'claude') syncStatusCalls += 1;
+        return {
+          available: id === 'claude' ? syncAvailable : true,
+          models: [],
+          ...(id === 'claude' && !syncAvailable ? { note: 'Обновлено синхронно' } : {}),
+        };
+      },
+      statusAsync: async () => {
+        if (id === 'claude') {
+          const idx = ++asyncCallIndex;
+          await new Promise<void>((resolve) => {
+            resolvers[idx] = resolve;
+          });
+          return {
+            available: true,
+            models: [],
+            note: `async-${idx}`,
+          };
+        }
+        return { available: true, models: [] };
+      },
+      checkAuthAsync: async () => ({
+        state: 'authenticated',
+        authMode: id === 'devin' ? 'subscription-cli' : 'api-key',
+        detail: `auth-${id}`,
+      }),
+    }),
+  );
+
+  const doctor = new DoctorService(dir, executors, createMockCatalog(), createMockMcp(), {
+    providersCacheTtlMs: 60_000,
+  });
+
+  // Start async scan #1 (epoch 1) and hold it in flight.
+  const pending1 = doctor.providersAsync();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(asyncCallIndex, 1);
+
+  // Force sync refresh while scan #1 is still pending: clears providersPending & bumps epoch.
+  syncAvailable = false;
+  const refreshedSync = doctor.providers(true);
+  assert.equal(syncStatusCalls, 1);
+  assert.equal(refreshedSync.find((p) => p.executor === 'claude')?.available, false);
+  assert.equal(refreshedSync.find((p) => p.executor === 'claude')?.auth, undefined);
+  assert.equal(doctor.providers(false), refreshedSync);
+  assert.equal(syncStatusCalls, 1, 'cached sync result must be reused within TTL');
+
+  // Calling providersAsync() now must NOT coalesce onto pending1 or return sync cache without auth.
+  const pending2 = doctor.providersAsync();
+  assert.notEqual(pending2, pending1);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(asyncCallIndex, 2);
+
+  // Complete async scan #2 first (epoch 2).
+  resolvers[2]?.();
+  const result2 = await pending2;
+  assert.equal(result2.find((p) => p.executor === 'claude')?.note, 'async-2');
+  assert.equal(result2.find((p) => p.executor === 'devin')?.authMode, 'subscription-cli');
+
+  // Complete stale async scan #1 (epoch 1) afterwards: must NOT overwrite epoch 2 cache.
+  resolvers[1]?.();
+  const result1 = await pending1;
+  assert.equal(result1.find((p) => p.executor === 'claude')?.note, 'async-1');
+
+  const cachedAfterStale = doctor.providers(false);
+  assert.equal(cachedAfterStale.find((p) => p.executor === 'claude')?.note, 'async-2');
+  const asyncCachedAfterStale = await doctor.providersAsync();
+  assert.equal(asyncCachedAfterStale, result2);
+  assert.equal(asyncCallIndex, 2);
+});
+
+test('DoctorService supports syntheticPaths for all 6 providers including devin and marks unavailable devin as fail', async (t) => {
+  const dir = createTempDir(t, 'land-doctor-devin-');
+  const fakeCmd = createFakeCli(dir, 'cli.mjs', '1.0.0');
+
+  const executors: Executor[] = ALL_EXECUTORS.map((id) =>
+    createMockExecutor(id, {
+      command: () => (id === 'ollama' || id === 'devin' ? undefined : fakeCmd),
+      statusAsync: async () => ({
+        available: id !== 'ollama' && id !== 'devin',
+        models: [],
+        ...(id === 'devin' ? { note: 'Devin CLI не установлен' } : {}),
+      }),
+      checkAuthAsync: async () => ({
+        state: 'authenticated',
+        authMode: id === 'ollama' ? 'local' : 'subscription-cli',
+        detail: 'ok',
+      }),
+    }),
+  );
+
+  const doctor = new DoctorService(dir, executors, createMockCatalog(), createMockMcp(), {
+    syntheticPaths: true,
+    daemonPort: 59_125,
+    officePort: 59_125,
+  });
+
+  const providers = await doctor.providersAsync();
+  const byProvider = new Map(providers.map((item) => [item.executor, item]));
+  assert.equal(providers.length, 6);
+  assert.equal(byProvider.get('claude')?.path, 'demo://claude');
+  assert.equal(byProvider.get('ollama')?.path, 'http://127.0.0.1:11434');
+  assert.equal(byProvider.get('devin')?.available, false);
+  assert.equal(byProvider.get('devin')?.path, undefined);
+
+  const checks = await doctor.run();
+  const byCheck = new Map(checks.map((item) => [item.id, item]));
+  assert.equal(byCheck.get('cli-ollama')?.status, 'warn');
+  assert.equal(byCheck.get('cli-devin')?.status, 'fail');
+
+  // Verify synthetic path mapping for available devin as well.
+  const withDevin = new DoctorService(
+    dir,
+    ALL_EXECUTORS.map((id) =>
+      createMockExecutor(id, {
+        command: () => (id === 'ollama' ? undefined : fakeCmd),
+        statusAsync: async () => ({ available: true, models: [] }),
+        checkAuthAsync: async () => ({ state: 'authenticated', authMode: 'subscription-cli', detail: 'ok' }),
+      }),
+    ),
+    createMockCatalog(),
+    createMockMcp(),
+    { syntheticPaths: true },
+  );
+  const availableDevin = (await withDevin.providersAsync()).find((item) => item.executor === 'devin');
+  assert.equal(availableDevin?.path, 'demo://devin');
+  assert.equal(availableDevin?.authMode, 'subscription-cli');
+});
+
+test('GeminiExecutor stat-only auth invariant: source never reads credential files', () => {
+  const source = readFileSync(new URL('./executors/gemini.ts', import.meta.url), 'utf8');
+  const fsImportMatch = source.match(/from\s+['"]node:fs['"]/);
+  const fsPromisesImportMatch = source.match(/from\s+['"]node:fs\/promises['"]/);
+  assert.ok(fsImportMatch, 'gemini.ts should import from node:fs');
+  assert.ok(fsPromisesImportMatch, 'gemini.ts should import from node:fs/promises');
+
+  const stripped = source
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/\/\/.*$/gm, '');
+
+  const nodeFsImport = stripped.match(/import\s*\{([^}]+)\}\s*from\s*['"]node:fs['"]/);
+  assert.equal(nodeFsImport?.[1].trim(), 'statSync', 'gemini.ts must only import statSync from node:fs');
+
+  const nodeFsPromisesImport = stripped.match(/import\s*\{([^}]+)\}\s*from\s*['"]node:fs\/promises['"]/);
+  assert.equal(nodeFsPromisesImport?.[1].trim(), 'stat', 'gemini.ts must only import stat from node:fs/promises');
+
+  for (const forbidden of [
+    /\breadFileSync\s*\(/,
+    /\breadFile\s*\(/,
+    /\bcreateReadStream\s*\(/,
+    /\bopenSync\s*\(/,
+    /\bopen\s*\(/,
+    /\breaddirSync\s*\(/,
+    /\breaddir\s*\(/,
+    /\bjsonFile\s*\(/,
+  ]) {
+    assert.equal(forbidden.test(stripped), false, `gemini.ts must not invoke ${forbidden}`);
+  }
+
+  for (const credFile of ['oauth_creds.json', 'google_accounts.json']) {
+    assert.ok(stripped.includes(credFile), `expected ${credFile} metadata check in gemini.ts`);
+    assert.equal(
+      new RegExp(`(?:readFile|readFileSync|createReadStream|open|openSync|jsonFile)[^;\\n]*${credFile}`).test(stripped),
+      false,
+      `${credFile} must never be read`,
+    );
+  }
+});
+
+test('GeminiExecutor checks credential file metadata without parsing or leaking contents', async (t) => {
+  const dir = createTempDir(t, 'land-gemini-auth-');
+  const geminiDir = join(dir, '.gemini');
+  mkdirSync(geminiDir, { recursive: true });
+  const fakeCmd = createFakeCli(dir, 'gemini.mjs', '1.0.0');
+
+  const prevHome = process.env.HOME;
+  const prevUserProfile = process.env.USERPROFILE;
+  const prevGeminiKey = process.env.GEMINI_API_KEY;
+  const prevGoogleKey = process.env.GOOGLE_API_KEY;
+  t.after(() => {
+    if (prevHome === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome;
+    if (prevUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = prevUserProfile;
+    if (prevGeminiKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = prevGeminiKey;
+    if (prevGoogleKey === undefined) delete process.env.GOOGLE_API_KEY;
+    else process.env.GOOGLE_API_KEY = prevGoogleKey;
+  });
+
+  process.env.HOME = dir;
+  process.env.USERPROFILE = dir;
+  delete process.env.GEMINI_API_KEY;
+  delete process.env.GOOGLE_API_KEY;
+
+  const executor = new GeminiExecutor({ command: fakeCmd });
+  const sentinel = 'NOT-JSON-SECRET-SENTINEL-DO-NOT-READ';
+  const oauthPath = join(geminiDir, 'oauth_creds.json');
+  const accountsPath = join(geminiDir, 'google_accounts.json');
+
+  // Empty directory -> unauthenticated.
+  assert.equal((await executor.checkAuthAsync()).state, 'unauthenticated');
+  assert.equal(executor.status().available, false);
+
+  // Non-JSON non-empty oauth_creds.json -> authenticated purely via stat() size > 0, no content leaked.
+  writeFileSync(oauthPath, sentinel, 'utf8');
+  const oauthAsync = await executor.checkAuthAsync();
+  assert.equal(oauthAsync.state, 'authenticated');
+  assert.equal(oauthAsync.authMode, 'subscription-cli');
+  assert.equal(oauthAsync.detail?.includes(sentinel), false);
+  assert.equal(executor.status().available, true);
+
+  // Empty oauth_creds.json + non-JSON non-empty google_accounts.json -> authenticated via google_accounts.json.
+  writeFileSync(oauthPath, '', 'utf8');
+  writeFileSync(accountsPath, sentinel, 'utf8');
+  const accountsAsync = await executor.checkAuthAsync();
+  assert.equal(accountsAsync.state, 'authenticated');
+  assert.equal(accountsAsync.authMode, 'subscription-cli');
+  assert.match(accountsAsync.detail ?? '', /google_accounts\.json/);
+  assert.equal(accountsAsync.detail?.includes(sentinel), false);
+
+  // Both empty (0 bytes) -> unauthenticated.
+  writeFileSync(accountsPath, '', 'utf8');
+  assert.equal((await executor.checkAuthAsync()).state, 'unauthenticated');
+
+  // Directory masquerading as oauth_creds.json -> treated as missing (not authenticated).
+  rmSync(oauthPath, { force: true });
+  mkdirSync(oauthPath);
+  assert.equal((await executor.checkAuthAsync()).state, 'unauthenticated');
+
+  // API key env var takes precedence and does not leak value.
+  process.env.GEMINI_API_KEY = sentinel;
+  const apiKeyAuth = await executor.checkAuthAsync();
+  assert.equal(apiKeyAuth.state, 'authenticated');
+  assert.equal(apiKeyAuth.authMode, 'api-key');
+  assert.equal(apiKeyAuth.detail?.includes(sentinel), false);
 });

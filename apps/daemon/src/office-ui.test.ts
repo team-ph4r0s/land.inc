@@ -628,6 +628,7 @@ test('repository licensing, attribution, version and hygiene invariants hold', (
   for (const required of [
     'GNU GENERAL PUBLIC LICENSE',
     'Version 3',
+    'GPL-3.0-or-later',
     'Section 7(b)',
     'https://github.com/team-ph4r0s/land.inc',
     'https://app.lava.top/pharosteam',
@@ -686,4 +687,48 @@ test('donation URL is defined in utils.ts and referenced in board.ts, settings.t
       `expected ${filename} to reference DONATION_URL`,
     );
   }
+});
+
+test('every docs/screenshots/*.png referenced in README.md exists on disk', () => {
+  const readme = readFileSync(join(REPO_ROOT, 'README.md'), 'utf8');
+  const matches = [...readme.matchAll(/docs\/screenshots\/[A-Za-z0-9._-]+\.png/g)].map((m) => m[0]);
+  const uniquePaths = [...new Set(matches)].sort();
+
+  assert.ok(uniquePaths.length > 0, 'expected README.md to reference at least one screenshot');
+
+  const missing = uniquePaths.filter((relPath) => !existsSync(join(REPO_ROOT, relPath)));
+  assert.deepEqual(missing, [], `missing screenshot files referenced in README.md: ${missing.join(', ')}`);
+});
+
+test('apps/office/src/*.ts contain zero inline HTML style attributes', () => {
+  const inlineStyleWidthRe = /\bstyle\s*=\s*(?:\\?["'])\s*width\s*:/i;
+  const inlineStyleAttrRe = /(?<!\b(?:const|let|var)\s+)\bstyle\s*=\s*(?:\\?["'])/i;
+  const tsFiles = readdirSync(OFFICE_SRC_DIR)
+    .filter((name) => name.endsWith('.ts'))
+    .sort();
+
+  assert.ok(tsFiles.length > 0, 'expected at least one .ts file in apps/office/src');
+
+  const hits: string[] = [];
+  for (const name of tsFiles) {
+    const lines = readFileSync(join(OFFICE_SRC_DIR, name), 'utf8').split(/\r?\n/);
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i];
+      if (inlineStyleWidthRe.test(line)) {
+        hits.push(`apps/office/src/${name}:${i + 1} contains inline style="width:..."`);
+      } else if (inlineStyleAttrRe.test(line)) {
+        hits.push(`apps/office/src/${name}:${i + 1} contains inline HTML style="..." attribute`);
+      }
+    }
+  }
+
+  assert.deepEqual(hits, []);
+});
+
+test('apps/office/src/meeting.ts keeps the pipeline builder empty by default', () => {
+  const meetingSrc = readFileSync(join(OFFICE_SRC_DIR, 'meeting.ts'), 'utf8');
+  assert.match(meetingSrc, /\bprivate\s+steps(?:\s*:\s*[^=]+)?\s*=\s*\[\s*\]/);
+  assert.match(meetingSrc, /\bprivate\s+quickPlanner(?:\s*:\s*[^=]+)?\s*=\s*''/);
+  assert.match(meetingSrc, /\bprivate\s+quickImplementer(?:\s*:\s*[^=]+)?\s*=\s*''/);
+  assert.match(meetingSrc, /\bprivate\s+quickReviewer(?:\s*:\s*[^=]+)?\s*=\s*''/);
 });

@@ -5,13 +5,21 @@
 // Subject to GPLv3 Section 7(b) Additional Terms (see LICENSE and NOTICE).
 
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
+import { DEFAULT_SETTINGS, type Executor, type ProviderSoftBudget } from '@land/protocol';
+import { fakeExecutors } from './fake-executors.ts';
 import {
   computePacedDelayMs,
   isRateLimitText,
   parseRetryAfterMs,
   resolveEffectiveOrchestration,
 } from './orchestration-policy.ts';
+import type { QuotaService } from './quota.ts';
+import { Store } from './store.ts';
+import { TaskBoard } from './tasks.ts';
 
 test('resolveEffectiveOrchestration enforces safe, balanced, and clamped custom rules', () => {
   const safe = resolveEffectiveOrchestration();
@@ -83,4 +91,134 @@ test('parseRetryAfterMs extracts header, phrase, and ISO timestamp with bounds',
   assert.equal(parseRetryAfterMs('Подождите 30 сек', now), 30_000);
   assert.equal(parseRetryAfterMs('resets_at: "2026-12-25T12:03:00Z"', now), 180_000);
   assert.equal(parseRetryAfterMs('no retry info here', now), undefined);
+});
+
+test('normalizeSoftBudgets handles rounding, negatives, null, non-finite, and upper clamps via resolveEffectiveOrchestration', () => {
+  const softBudgets = {
+    claude: { hourlyRequests: 0.4, dailyRequests: 0.49 },
+    codex: { hourlyRequests: 0.5, dailyRequests: 19.6 },
+    gemini: { hourlyRequests: -5, dailyRequests: -0.1 },
+    antigravity: { hourlyRequests: Number.NaN, dailyRequests: Number.POSITIVE_INFINITY },
+    devin: { hourlyRequests: Number.NEGATIVE_INFINITY, dailyRequests: 100_001 },
+    ollama: { hourlyRequests: 10_001, dailyRequests: null as unknown as number },
+    unknownProvider: { hourlyRequests: 10, dailyRequests: 20 },
+  } as unknown as Partial<Record<Executor, ProviderSoftBudget>>;
+
+  const resolved = resolveEffectiveOrchestration({
+    orchestration: {
+      ...structuredClone(DEFAULT_SETTINGS.orchestration),
+      softBudgets,
+    },
+  });
+
+  assert.deepEqual(resolved.softBudgets, {
+    codex: { hourlyRequests: 1, dailyRequests: 20 },
+    devin: { dailyRequests: 100_000 },
+    ollama: { hourlyRequests: 10_000 },
+  });
+
+  const nullRoot = resolveEffectiveOrchestration({
+    orchestration: {
+      ...structuredClone(DEFAULT_SETTINGS.orchestration),
+      softBudgets: null as unknown as Partial<Record<Executor, ProviderSoftBudget>>,
+    },
+  });
+  assert.deepEqual(nullRoot.softBudgets, {});
+
+  const nullEntries = resolveEffectiveOrchestration({
+    orchestration: {
+      ...structuredClone(DEFAULT_SETTINGS.orchestration),
+      softBudgets: {
+        claude: null as unknown as ProviderSoftBudget,
+        codex: { hourlyRequests: '12' as unknown as number, dailyRequests: 20.4 },
+      },
+    },
+  });
+  assert.deepEqual(nullEntries.softBudgets, { codex: { dailyRequests: 20 } });
+});
+
+test('TaskBoard scheduleCooldownDrain preserves earlier deadline and clamps delays to 32-bit signed max', (t) => {
+  const MAX_TIMER_MS = 2_147_483_647;
+  const cwd = mkdtempSync(join(tmpdir(), 'land-cooldown-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+
+  const cooldowns = new Map<Executor, number>();
+  const fakeQuota = {
+    cooldownRemainingMs: (ex: Executor) => cooldowns.get(ex) ?? 0,
+  } as unknown as QuotaService;
+
+  const board = new TaskBoard(new Store(), {
+    executors: fakeExecutors(),
+    file: null,
+    quota: fakeQuota,
+  });
+
+  type FakeTimer = { id: number; delay: number; unreffed: boolean; cleared: boolean };
+  const scheduled: FakeTimer[] = [];
+  const cleared: number[] = [];
+  let nextId = 1;
+
+  const origSetTimeout = globalThis.setTimeout;
+  const origClearTimeout = globalThis.clearTimeout;
+  const queuedIds: string[] = [];
+
+  try {
+    globalThis.setTimeout = ((_fn: (...args: unknown[]) => void, delay?: number) => {
+      const entry: FakeTimer = { id: nextId++, delay: Number(delay), unreffed: false, cleared: false };
+      scheduled.push(entry);
+      return {
+        unref() {
+          entry.unreffed = true;
+          return this;
+        },
+        ref() {
+          return this;
+        },
+        __fakeId: entry.id,
+      } as unknown as ReturnType<typeof setTimeout>;
+    }) as typeof setTimeout;
+
+    globalThis.clearTimeout = ((handle?: ReturnType<typeof setTimeout>) => {
+      const fakeId = (handle as unknown as { __fakeId?: number } | undefined)?.__fakeId;
+      if (typeof fakeId === 'number') {
+        cleared.push(fakeId);
+        const found = scheduled.find((item) => item.id === fakeId);
+        if (found) found.cleared = true;
+      }
+    }) as typeof clearTimeout;
+
+    // Delay larger than signed 32-bit max must clamp instead of overflowing.
+    cooldowns.set('claude', 5_000_000_000);
+    queuedIds.push(board.createQueued({ prompt: 't1', cwd, executor: 'claude', model: 'claude-sonnet-4-6', access: 'read' }).id);
+    assert.equal(scheduled.length, 1);
+    assert.equal(scheduled[0].delay, MAX_TIMER_MS);
+    assert.equal(scheduled[0].unreffed, true);
+
+    // An earlier deadline replaces the longer timer.
+    cooldowns.set('codex', 60_000);
+    queuedIds.push(board.createQueued({ prompt: 't2', cwd, executor: 'codex', model: 'gpt-5.4', access: 'read' }).id);
+    assert.equal(scheduled.length, 2);
+    assert.deepEqual(cleared, [1]);
+    assert.equal(scheduled[1].delay, 60_050);
+
+    // A later deadline must preserve the existing earlier timer untouched.
+    cooldowns.set('gemini', 120_000);
+    queuedIds.push(board.createQueued({ prompt: 't3', cwd, executor: 'gemini', model: 'gemini-2.5-pro', access: 'read' }).id);
+    assert.equal(scheduled.length, 2);
+    assert.deepEqual(cleared, [1]);
+
+    // A strictly earlier deadline replaces timer #2.
+    cooldowns.set('devin', 10_000);
+    queuedIds.push(board.createQueued({ prompt: 't4', cwd, executor: 'devin', model: 'swe-2.1', access: 'read' }).id);
+    assert.equal(scheduled.length, 3);
+    assert.deepEqual(cleared, [1, 2]);
+    assert.equal(scheduled[2].delay, 10_050);
+
+    // Cancelling all queued tasks clears the active cooldown drain timer.
+    for (const id of queuedIds) board.cancel(id);
+    assert.deepEqual(cleared, [1, 2, 3]);
+  } finally {
+    globalThis.setTimeout = origSetTimeout;
+    globalThis.clearTimeout = origClearTimeout;
+  }
 });
