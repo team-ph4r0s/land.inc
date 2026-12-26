@@ -176,9 +176,10 @@ function drawBody(g: Graphics, look: Look, bodyTop: number, bodyBottom: number):
       g.poly([0, bodyTop + 2, 3.2, bodyTop + 6, 0, bodyTop + 10, -3.2, bodyTop + 6]).fill({ color: 0xdbeafe, alpha: 0.5 });
       break;
     case 'gemini':
-      // Symmetrical twin-prism collar emblem on chest
+      // Symmetrical twin-facet prism emblem on chest
       g.poly([-5, bodyTop, 0, bodyTop + 3.5, 5, bodyTop]).fill(0xe8eef8);
-      star4(g, 0, bodyTop + 7.5, 3.2, 0xe8eef8);
+      g.poly([0, bodyTop + 4.4, 3.2, bodyTop + 7.5, 0, bodyTop + 10.6, -3.2, bodyTop + 7.5]).fill(0xe8eef8);
+      g.poly([0, bodyTop + 5.7, 1.8, bodyTop + 7.5, 0, bodyTop + 9.3, -1.8, bodyTop + 7.5]).fill(0x28568f);
       break;
     case 'ollama':
       // Cozy rolled turtleneck collar + ribbed hem strip
@@ -410,9 +411,10 @@ function drawHeadwear(g: Graphics, look: Look, hy: number, R: number, t: number)
     case 'codex': // architectural visor
       g.roundRect(-R + 1, hy - 6, R * 2 - 2, 3, 1.5).fill(0x0f766e);
       break;
-    case 'gemini': // crisp 4-point prism crest pin above forehead
-      star4(g, 0, top - 5, 5, 0x3b7dd8);
-      star4(g, 0, top - 5, 2.4, 0xe8eef8);
+    case 'gemini': // crisp faceted prism headset pin above forehead
+      g.poly([-4.8, top - 2, -2.4, top - 8, 2.4, top - 8, 4.8, top - 2, 0, top + 0.5]).fill(0x3b7dd8);
+      g.poly([-2.4, top - 8, 2.4, top - 8, 0, top - 2.2]).fill(0x7fb0f0);
+      g.poly([-2.2, top - 2.8, 0, top - 5.2, 2.2, top - 2.8, 0, top - 0.8]).fill(0xe8eef8);
       break;
     case 'ollama': // cozy folded-cuff knit beanie with small stubby ear tabs
       g.roundRect(-7.5, top - 5.5, 4.2, 6, 2).fill(0x2d6a53);
@@ -542,18 +544,4 @@ function star(g: Graphics, x: number, y: number, r: number, color: number): void
     pts.push(x + Math.cos(a) * rr, y + Math.sin(a) * rr);
   }
   g.poly(pts).fill(color);
-}
-
-function star4(g: Graphics, x: number, y: number, r: number, color: number): void {
-  const inner = r * 0.36;
-  g.poly([
-    x, y - r,
-    x + inner, y - inner,
-    x + r, y,
-    x + inner, y + inner,
-    x, y + r,
-    x - inner, y + inner,
-    x - r, y,
-    x - inner, y - inner,
-  ]).fill(color);
 }

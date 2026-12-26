@@ -1523,7 +1523,8 @@ export class TaskBoardPanel {
     const head = this.list.querySelector<HTMLElement>('.conversation-head')!;
     const totalChars = group.turns.reduce((acc, t) => acc + t.prompt.length + (this.taskResultText(t)?.length ?? 0), 0);
     const contextGauge = renderContextBudgetGauge(totalChars, DEFAULT_CONTEXT_MAX_CHARS);
-    const titleText = group.title || group.turns[0].prompt.slice(0, 36);
+    const rawPrompt = group.turns[0].prompt.trim();
+    const titleText = group.title || (rawPrompt.length > 36 ? `${rawPrompt.slice(0, 35)}…` : rawPrompt);
 
     const headHtml = `
       <div>
