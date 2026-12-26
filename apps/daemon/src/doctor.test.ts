@@ -276,6 +276,8 @@ test('DoctorService.providersAsync caches results until force is true and dedupl
 
   const doctor = new DoctorService(dir, executors, createMockCatalog(), createMockMcp(), {
     providersCacheTtlMs: 60_000,
+    verifyExecutable: () => ({ ok: true, version: '1.0.0' }),
+    verifyExecutableAsync: async () => ({ ok: true, version: '1.0.0' }),
   });
 
   const first = doctor.providersAsync();
@@ -341,7 +343,10 @@ test('DoctorService.providersAsync isolates throwing executors so healthy provid
     }),
   ];
 
-  const doctor = new DoctorService(dir, executors, createMockCatalog(), createMockMcp());
+  const doctor = new DoctorService(dir, executors, createMockCatalog(), createMockMcp(), {
+    verifyExecutable: () => ({ ok: true, version: '3.0.0' }),
+    verifyExecutableAsync: async () => ({ ok: true, version: '3.0.0' }),
+  });
   const providers = await doctor.providersAsync();
   const byId = new Map(providers.map((item) => [item.executor, item]));
 
@@ -378,7 +383,10 @@ test('DoctorService.providersAsync skips checkAuthAsync when a non-HTTP CLI is u
     }),
   );
 
-  const doctor = new DoctorService(dir, executors, createMockCatalog(), createMockMcp());
+  const doctor = new DoctorService(dir, executors, createMockCatalog(), createMockMcp(), {
+    verifyExecutable: () => ({ ok: true, version: '3.0.0' }),
+    verifyExecutableAsync: async () => ({ ok: true, version: '3.0.0' }),
+  });
   const providers = await doctor.providersAsync();
   const byId = new Map(providers.map((item) => [item.executor, item]));
 
@@ -412,6 +420,8 @@ test('DoctorService.run passes Node >= 24.0, includes models and land-home fix k
   const doctor = new DoctorService(missingHome, executors, catalog, createMockMcp(), {
     daemonPort: 59_123,
     officePort: 59_124,
+    verifyExecutable: () => ({ ok: true, version: '1.0.0' }),
+    verifyExecutableAsync: async () => ({ ok: true, version: '1.0.0' }),
   });
 
   const checks = await doctor.run();
@@ -506,6 +516,8 @@ test('DoctorService.providers(true) clears providersPending, bumps epoch, and pr
 
   const doctor = new DoctorService(dir, executors, createMockCatalog(), createMockMcp(), {
     providersCacheTtlMs: 60_000,
+    verifyExecutable: () => ({ ok: true, version: '1.0.0' }),
+    verifyExecutableAsync: async () => ({ ok: true, version: '1.0.0' }),
   });
 
   // Start async scan #1 (epoch 1) and hold it in flight.
@@ -570,6 +582,8 @@ test('DoctorService supports syntheticPaths for all 6 providers including devin 
     syntheticPaths: true,
     daemonPort: 59_125,
     officePort: 59_125,
+    verifyExecutable: () => ({ ok: true, version: '1.0.0' }),
+    verifyExecutableAsync: async () => ({ ok: true, version: '1.0.0' }),
   });
 
   const providers = await doctor.providersAsync();
@@ -597,7 +611,11 @@ test('DoctorService supports syntheticPaths for all 6 providers including devin 
     ),
     createMockCatalog(),
     createMockMcp(),
-    { syntheticPaths: true },
+    {
+      syntheticPaths: true,
+      verifyExecutable: () => ({ ok: true, version: '1.0.0' }),
+      verifyExecutableAsync: async () => ({ ok: true, version: '1.0.0' }),
+    },
   );
   const availableDevin = (await withDevin.providersAsync()).find((item) => item.executor === 'devin');
   assert.equal(availableDevin?.path, 'demo://devin');

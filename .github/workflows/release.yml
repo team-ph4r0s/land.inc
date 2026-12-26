@@ -144,6 +144,9 @@ jobs:
           if (-not $env:RELEASE_VERSION -or $env:RELEASE_VERSION -cnotmatch $versionPattern) {
             throw 'Invalid release version'
           }
+          if ('${{ github.event_name }}' -ceq 'workflow_dispatch' -and '${{ github.ref }}' -cne 'refs/heads/main') {
+            throw 'Manual release must run from refs/heads/main'
+          }
 
           node scripts/release-version.mjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -184,6 +187,9 @@ jobs:
           $versionPattern = '^(0|[1-9]\d{0,3})\.(0|[1-9]\d{0,3})(?:\.(0|[1-9]\d{0,3}))?(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$'
           if (-not $env:RELEASE_VERSION -or $env:RELEASE_VERSION -cnotmatch $versionPattern) {
             throw 'Invalid release version'
+          }
+          if ('${{ github.event_name }}' -ceq 'workflow_dispatch' -and '${{ github.ref }}' -cne 'refs/heads/main') {
+            throw 'Manual release must run from refs/heads/main'
           }
 
           $tag = "v$env:RELEASE_VERSION"

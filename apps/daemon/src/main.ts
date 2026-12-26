@@ -511,6 +511,7 @@ const server = createServer((req, res) => {
     req.on('error', () => {
       if (!res.destroyed) res.destroy();
     });
+    res.on('error', () => {});
     req.on('data', (chunk: Buffer | string) => {
       if (res.headersSent || res.writableEnded) return;
       const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk;

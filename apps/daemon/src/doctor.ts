@@ -59,6 +59,8 @@ export interface DoctorServiceOptions {
   officePort?: number;
   providersCacheTtlMs?: number;
   syntheticPaths?: boolean;
+  verifyExecutable?: typeof verifyExecutableRunnable;
+  verifyExecutableAsync?: typeof verifyExecutableRunnableAsync;
 }
 
 const SYNTHETIC_PROVIDER_PATHS: Readonly<Record<ProviderInfo['executor'], string>> = {
@@ -134,17 +136,18 @@ function buildProviderInfo(
   syntheticPaths = false,
 ): ProviderInfo {
   const isHttp = executor.id === 'ollama';
+  const syntheticAvailable = syntheticPaths && status?.available === true;
   const capabilities = executor.capabilities?.();
   const realPath = cmd ? (cmd.args[0] ?? cmd.command) : undefined;
   const basePath = syntheticPaths
-    ? (isHttp ? SYNTHETIC_PROVIDER_PATHS.ollama : (realPath ? SYNTHETIC_PROVIDER_PATHS[executor.id] : undefined))
+    ? (isHttp ? SYNTHETIC_PROVIDER_PATHS.ollama : (realPath || syntheticAvailable ? SYNTHETIC_PROVIDER_PATHS[executor.id] : undefined))
     : realPath;
   const version = verified?.ok ? verified.version : undefined;
 
   let available: boolean;
   let note: string | undefined;
 
-  if (!isHttp && !cmd) {
+  if (!isHttp && !cmd && !syntheticAvailable) {
     available = false;
     note = status?.note ?? 'CLI не найден или не запускается';
   } else if (!isHttp && verified && !verified.ok) {
@@ -170,11 +173,15 @@ function buildProviderInfo(
   };
 }
 
-function inspectProviderSync(executor: Executor, syntheticPaths = false): ProviderInfo {
+function inspectProviderSync(
+  executor: Executor,
+  syntheticPaths = false,
+  verifyFn: typeof verifyExecutableRunnable = verifyExecutableRunnable,
+): ProviderInfo {
   try {
     const cmd = executor.command();
     const isHttp = executor.id === 'ollama';
-    const verified = cmd ? verifyExecutableRunnable(cmd) : undefined;
+    const verified = cmd ? verifyFn(cmd) : undefined;
     const status = isHttp || !cmd || verified?.ok ? executor.status() : undefined;
     return buildProviderInfo(executor, cmd, verified, status, undefined, syntheticPaths);
   } catch {
@@ -187,12 +194,16 @@ function inspectProviderSync(executor: Executor, syntheticPaths = false): Provid
   }
 }
 
-async function inspectProviderAsync(executor: Executor, syntheticPaths = false): Promise<ProviderInfo> {
+async function inspectProviderAsync(
+  executor: Executor,
+  syntheticPaths = false,
+  verifyAsyncFn: typeof verifyExecutableRunnableAsync = verifyExecutableRunnableAsync,
+): Promise<ProviderInfo> {
   try {
     const cmd = executor.command();
     const isHttp = executor.id === 'ollama';
     const [verifiedSettled, statusSettled, authSettled] = await Promise.allSettled([
-      cmd ? verifyExecutableRunnableAsync(cmd, TOOL_TIMEOUT_MS) : Promise.resolve(undefined),
+      cmd ? verifyAsyncFn(cmd, TOOL_TIMEOUT_MS) : Promise.resolve(undefined),
       executor.statusAsync ? executor.statusAsync() : Promise.resolve(executor.status()),
       isHttp || cmd
         ? (executor.checkAuthAsync ? executor.checkAuthAsync() : Promise.resolve(undefined))
@@ -200,7 +211,14 @@ async function inspectProviderAsync(executor: Executor, syntheticPaths = false):
     ]);
     const verified = verifiedSettled.status === 'fulfilled' ? verifiedSettled.value : undefined;
     const status = statusSettled.status === 'fulfilled' ? statusSettled.value : undefined;
-    const auth = authSettled.status === 'fulfilled' ? authSettled.value : undefined;
+    let auth = authSettled.status === 'fulfilled' ? authSettled.value : undefined;
+    if (!auth && syntheticPaths && status?.available && executor.checkAuthAsync) {
+      try {
+        auth = await executor.checkAuthAsync();
+      } catch {
+        // leave auth undefined on synthetic fallback errors
+      }
+    }
     if (isHttp && !cmd && !status) {
       return buildProviderInfo(
         executor,
@@ -568,6 +586,8 @@ export class DoctorService {
   private readonly officePort?: number;
   private readonly providersCacheTtlMs: number;
   private readonly syntheticPaths: boolean;
+  private readonly verifyExecutable: typeof verifyExecutableRunnable;
+  private readonly verifyExecutableAsync: typeof verifyExecutableRunnableAsync;
   private providersCache?: ProviderInfo[];
   private providersCachedAt = 0;
   private providersCacheHasAuth = false;
@@ -592,6 +612,8 @@ export class DoctorService {
     this.officePort = options.officePort;
     this.providersCacheTtlMs = options.providersCacheTtlMs ?? PROVIDERS_CACHE_TTL_MS;
     this.syntheticPaths = options.syntheticPaths === true;
+    this.verifyExecutable = options.verifyExecutable ?? verifyExecutableRunnable;
+    this.verifyExecutableAsync = options.verifyExecutableAsync ?? verifyExecutableRunnableAsync;
   }
 
   private hasFreshCache(): boolean {
@@ -604,7 +626,7 @@ export class DoctorService {
     }
     this.providersEpoch += 1;
     this.providersPending = undefined;
-    this.providersCache = this.executors.map((executor) => inspectProviderSync(executor, this.syntheticPaths));
+    this.providersCache = this.executors.map((executor) => inspectProviderSync(executor, this.syntheticPaths, this.verifyExecutable));
     this.providersCachedAt = Date.now();
     this.providersCacheHasAuth = false;
     return this.providersCache;
@@ -618,7 +640,7 @@ export class DoctorService {
       return this.providersPending;
     }
     const epoch = ++this.providersEpoch;
-    const pending = Promise.allSettled(this.executors.map((executor) => inspectProviderAsync(executor, this.syntheticPaths)))
+    const pending = Promise.allSettled(this.executors.map((executor) => inspectProviderAsync(executor, this.syntheticPaths, this.verifyExecutableAsync)))
       .then((settled) => settled.map((item, index): ProviderInfo => {
         if (item.status === 'fulfilled') return item.value;
         const executor = this.executors[index];

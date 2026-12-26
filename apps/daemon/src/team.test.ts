@@ -1,6 +1,6 @@
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -8,6 +8,19 @@ import { join } from 'node:path';
 import { DEFAULT_SETTINGS } from '@land/protocol';
 import type { Collaboration, LandSettings, NewTask, NewTeamRun, Task, TeamRun, TeamStepSpec } from '@land/protocol';
 import { createTeamCoordinator, handoffText, buildPrompt, MAX_PARTICIPANTS, createTeamRunner, parseVerdict, parseAssignments, BUILTIN_PRESETS } from './team.ts';
+
+const trackedTmpDirs = new Set<string>();
+function makeTrackedTmpDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  trackedTmpDirs.add(dir);
+  return dir;
+}
+after(() => {
+  for (const dir of trackedTmpDirs) {
+    try { rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ }
+  }
+  trackedTmpDirs.clear();
+});
 
 test('team forwards actual answers in three bounded turns and stops', () => {
   const created: NewTask[] = [];
@@ -184,7 +197,7 @@ test('a team cut short by a daemon restart says so on its task', () => {
   const { mkdtempSync, readFileSync } = require('node:fs') as typeof import('node:fs');
   const { join } = require('node:path') as typeof import('node:path');
   const { tmpdir } = require('node:os') as typeof import('node:os');
-  const file = join(mkdtempSync(join(tmpdir(), 'land-team-')), 'teams.json');
+  const file = join(makeTrackedTmpDir('land-team-'), 'teams.json');
   const created: NewTask[] = [];
   const first = createTeamCoordinator(stub(created), (e) => assert.fail(e), () => {}, { file });
   first.startTeam({ prompt: 'x', cwd: 'C:/p', executor: 'claude', model: 'sonnet', access: 'write' });
@@ -212,7 +225,7 @@ test('between turns the team is always on disk under one of its tasks', () => {
   const { mkdtempSync, readFileSync } = require('node:fs') as typeof import('node:fs');
   const { join } = require('node:path') as typeof import('node:path');
   const { tmpdir } = require('node:os') as typeof import('node:os');
-  const file = join(mkdtempSync(join(tmpdir(), 'land-team-')), 'teams.json');
+  const file = join(makeTrackedTmpDir('land-team-'), 'teams.json');
   const created: NewTask[] = [];
   const saved = () => JSON.parse(readFileSync(file, 'utf8')).active.map(([id]: [string]) => id);
   const board = stub(created);
@@ -238,7 +251,7 @@ test('teams.json is replaced atomically: no temporary file is left behind', () =
   const { mkdtempSync, readdirSync } = require('node:fs') as typeof import('node:fs');
   const { join } = require('node:path') as typeof import('node:path');
   const { tmpdir } = require('node:os') as typeof import('node:os');
-  const dir = mkdtempSync(join(tmpdir(), 'land-team-'));
+  const dir = makeTrackedTmpDir('land-team-');
   const created: NewTask[] = [];
   const coordinator = createTeamCoordinator(stub(created), (e) => assert.fail(e), () => {}, { file: join(dir, 'teams.json') });
   coordinator.startTeam({ prompt: 'x', cwd: 'C:/p', executor: 'claude', model: 'sonnet', access: 'read' });
@@ -315,7 +328,7 @@ test('after a restart the history is kept and a running collaboration is shown a
   const { mkdtempSync, writeFileSync } = require('node:fs') as typeof import('node:fs');
   const { join } = require('node:path') as typeof import('node:path');
   const { tmpdir } = require('node:os') as typeof import('node:os');
-  const file = join(mkdtempSync(join(tmpdir(), 'land-team-')), 'teams.json');
+  const file = join(makeTrackedTmpDir('land-team-'), 'teams.json');
   const first = teamWithStub(file);
   first.coordinator.startTeam({ prompt: 'x', cwd: 'C:/p', executor: 'claude', model: 'sonnet', access: 'read' });
   first.finish(1, 'done'); // the reviewer is running when the daemon goes down
@@ -380,7 +393,7 @@ function runnerWithStub(opts: { file?: string | null; settings?: () => LandSetti
     gemini: { available: true, models: models(['gemini-2.5-pro']) },
     devin: { available: true, models: models(['swe-2.1'], ['low', 'medium', 'high', 'max']) },
   } };
-  const dir = mkdtempSync(join(tmpdir(), 'land-run-'));
+  const dir = makeTrackedTmpDir('land-run-');
   const board = {
     config: () => config,
     create: (input: NewTask) => {
@@ -474,7 +487,7 @@ test('critic-refine loop returns work for revision until APPROVED or the iterati
 });
 
 test('resume from checkpoint: a failure on step 3 continues from step 3 without re-running steps 1 and 2', () => {
-  const file = join(mkdtempSync(join(tmpdir(), 'land-runs-')), 'team-runs.json');
+  const file = join(makeTrackedTmpDir('land-runs-'), 'team-runs.json');
   const first = runnerWithStub({ file });
   const steps = [
     step({ executor: 'claude', kind: 'worker', produces: 'ArchitectureSpec' }),
@@ -505,7 +518,7 @@ test('resume from checkpoint: a failure on step 3 continues from step 3 without 
 });
 
 test('a run interrupted by a daemon restart is resumable from its step', () => {
-  const file = join(mkdtempSync(join(tmpdir(), 'land-runs-')), 'team-runs.json');
+  const file = join(makeTrackedTmpDir('land-runs-'), 'team-runs.json');
   const first = runnerWithStub({ file });
   const run = first.runner.start({ prompt: 'Фича', cwd: 'C:/p', topology: 'sequential', steps: [step({ executor: 'claude', kind: 'worker' }), step({ executor: 'codex', kind: 'worker' })] });
   first.finish('t1', 'done', 'часть 1');
@@ -600,7 +613,7 @@ test('invalid team shapes, unavailable models and empty artifacts are rejected',
 });
 
 test('workflow presets: built-ins are fixed, custom ones persist', () => {
-  const file = join(mkdtempSync(join(tmpdir(), 'land-runs-')), 'team-runs.json');
+  const file = join(makeTrackedTmpDir('land-runs-'), 'team-runs.json');
   const { runner } = runnerWithStub({ file });
   assert.throws(() => runner.savePreset({ ...BUILTIN_PRESETS[0] }), /Встроенный/);
   const saved = runner.savePreset({ id: '', name: 'Мой', description: '', topology: 'sequential', steps: [step({ executor: 'codex', kind: 'worker' })] });

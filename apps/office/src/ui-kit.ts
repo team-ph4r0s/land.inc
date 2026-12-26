@@ -605,6 +605,7 @@ export function modelSelect(opts: ModelSelectOptions): ModelSelectController {
       customInputEl.value = currentModel;
     } else {
       customInputEl.hidden = modelSelectEl.value !== CUSTOM_MODEL_VAL;
+      if (customInputEl.hidden) customInputEl.value = '';
     }
 
     updateCustomValidity();
@@ -697,8 +698,13 @@ export function modelSelect(opts: ModelSelectOptions): ModelSelectController {
       populateModels();
     },
     setFilterExecutor: (ex?: Executor) => {
+      const changed = Boolean(ex && ex !== currentExecutor);
       filterExecutor = ex;
       if (ex) currentExecutor = ex;
+      if (changed) {
+        currentModel = '';
+        currentEffort = '';
+      }
       populateModels();
     },
     updateCatalog: () => {

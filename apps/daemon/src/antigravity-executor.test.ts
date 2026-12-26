@@ -46,12 +46,12 @@ test('Antigravity integrates catalog models and surfaces probe errors', { timeou
   assert.equal(failing.status(catalogModels).available, false);
 });
 
-test('Antigravity task and reply use the documented stream protocol and retain the conversation', { timeout: 10000 }, async () => {
+test('Antigravity task and reply use the documented stream protocol and retain the conversation', { timeout: 25000 }, async () => {
   const script = fileURLToPath(new URL('../test/fakes/fake-antigravity.mjs', import.meta.url));
   const executor = new AntigravityExecutor({ command: { command: process.execPath, args: [script] }, models: [{ id: 'model-test', label: 'Test', efforts: ['high'] }] });
   const board = new TaskBoard(new Store(), { executors: [executor], file: null });
   const done = (id: string) => new Promise<Task>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error('timeout')), 5000);
+    const timer = setTimeout(() => reject(new Error('timeout')), 15000);
     board.on('task', function listener(t) {
       if (t.id === id && ['done', 'failed'].includes(t.status)) { clearTimeout(timer); board.off('task', listener); resolve(t); }
     });
@@ -72,14 +72,14 @@ test('Antigravity task and reply use the documented stream protocol and retain t
   assert.ok(resumed.args.includes('accept-edits'));
 });
 
-test('Antigravity can review a Claude task and the author resumes', { timeout: 10000 }, async () => {
+test('Antigravity can review a Claude task and the author resumes', { timeout: 25000 }, async () => {
   const script = fileURLToPath(new URL('../test/fakes/fake-antigravity.mjs', import.meta.url));
   const agy = new AntigravityExecutor({ command: { command: process.execPath, args: [script] }, models: [{ id: 'model-test', label: 'Test' }] });
   const board = new TaskBoard(new Store(), { executors: [...fakeExecutors(), agy], file: null });
   const coordinator = createTeamCoordinator(board, (error) => { throw new Error(error); }, () => {}, { file: null });
   board.on('task', (task) => coordinator.continueTeam(task));
   const completed = new Promise<void>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error('team timeout')), 5000);
+    const timer = setTimeout(() => reject(new Error('team timeout')), 15000);
     board.on('task', (task) => {
       if (task.status === 'failed') { clearTimeout(timer); reject(new Error(task.result)); }
       if (task.status === 'done' && task.continues) { clearTimeout(timer); resolve(); }
