@@ -193,10 +193,11 @@ test('daemon rejects unauthenticated HTTP and WebSocket and revokes connections 
   assert.equal((await get('/', origin)).status, 401);
   assert.equal((await get('/?token=invalid', origin)).status, 401);
   assert.equal((await get('/token')).status, 403);
+  assert.equal((await get('/token', origin)).status, 403);
   assert.equal((await get('/token', 'https://example.org')).status, 403);
   assert.equal((await fetch(base + '/hook', { method: 'POST', body: '{}' })).status, 204);
 
-  const response = await get('/token', origin);
+  const response = await fetch(base + '/token', { headers: { Origin: origin, 'X-Land-Client': '1' } });
   assert.equal(response.headers.get('cache-control'), 'no-store');
   assert.equal(response.headers.get('access-control-allow-origin'), origin);
   const { token } = await response.json() as { token: string };
@@ -223,7 +224,7 @@ test('daemon rejects unauthenticated HTTP and WebSocket and revokes connections 
 
   assert.equal((await get('/?token=' + token)).status, 401);
   await expectWsRejection(wsBase + '/?token=' + token, 401, undefined, { origin });
-  const updated = await (await get('/token', origin)).json() as { token: string };
+  const updated = await (await fetch(base + '/token', { headers: { Origin: origin, 'X-Land-Client': '1' } })).json() as { token: string };
   assert.notEqual(updated.token, token);
   assert.equal((await get('/?token=' + updated.token)).status, 200);
 });

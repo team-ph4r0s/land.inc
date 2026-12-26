@@ -12,7 +12,7 @@ const SEMVER_SHORT_RE = /^(0|[1-9]\d{0,3})\.(0|[1-9]\d{0,3})$/;
 const SEMVER_FULL_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
 const ASYNC_RETRY_DELAYS_MS = [25, 50, 100] as const;
 const RETRYABLE_FS_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
-const WRITE_OPTIONS = { encoding: 'utf8', flag: 'wx', mode: 0o644 } as const;
+const WRITE_OPTIONS = { encoding: 'utf8', flag: 'wx', mode: 0o600 } as const;
 const LEGACY_ARTIFACT_NAMES = new Set(['mcp-configs', 'daemon.token']);
 
 function normalizeVersion(raw: string): string {

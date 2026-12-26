@@ -11,8 +11,9 @@ import {
 } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
-import { basename, delimiter, dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { OfficeRelease, UpdateState } from '@land/protocol';
+import { maskSecrets } from './mcp.ts';
 
 export const APP_ROOT = resolve(import.meta.dirname, '../../..');
 export const REPO_URL = 'https://github.com/team-ph4r0s/land.inc';
@@ -262,12 +263,12 @@ function runWithTimeout(command: string, args: string[], cwd: string, timeoutMs:
     });
 
     child.once('error', (error) => {
-      finish(new Error(`Не удалось запустить процесс обновления: ${error.message}`));
+      finish(new Error(`Не удалось запустить процесс обновления: ${maskSecrets(error.message)}`));
     });
 
     child.once('close', (code) => {
       const stdout = Buffer.concat(stdoutChunks).toString('utf8');
-      const stderr = Buffer.concat(stderrChunks).toString('utf8').trim();
+      const stderr = maskSecrets(Buffer.concat(stderrChunks).toString('utf8').trim());
       if (timedOut) {
         finish(new Error(`Операция обновления превысила лимит ожидания (${Math.round(timeoutMs / 1000)} с) и была остановлена`));
         return;
@@ -465,7 +466,7 @@ export function findNpmCli(hint = process.env.npm_execpath, options: FindNpmOpti
 
 function isStrictlyInside(childPath: string, parentPath: string): boolean {
   const rel = relative(parentPath, childPath);
-  return Boolean(rel) && !isAbsolute(rel) && rel !== '.' && !rel.startsWith('..');
+  return Boolean(rel) && !isAbsolute(rel) && rel !== '.' && rel !== '..' && !rel.startsWith(`..${sep}`);
 }
 
 function normalizeKey(targetPath: string): string {
@@ -620,7 +621,7 @@ export async function prepareRelease(
     await runner('git', ['checkout', '--detach', sha], target);
     if (version(target) !== release.version) throw new Error('VERSION не соответствует тегу релиза');
     report('Устанавливаем зависимости в новой папке…');
-    await runner(process.execPath, [npmPath, 'ci', '--engine-strict'], target);
+    await runner(process.execPath, [npmPath, 'ci', '--engine-strict', '--ignore-scripts'], target);
     report('Проверяем TypeScript и тесты…');
     await runner(process.execPath, [npmPath, 'run', 'typecheck'], target);
     await runner(process.execPath, [npmPath, 'test'], target);
@@ -743,6 +744,7 @@ export class UpdatesService {
           data = JSON.parse(await this.runner('gh', ['api', `repos/${repo}/releases/latest`], this.root));
         } catch {
           const response = await fetch(apiUrl, {
+            redirect: 'error',
             headers: {
               Accept: 'application/vnd.github+json',
               'User-Agent': `land.inc/${this.state.current} (+${REPO_URL})`,
@@ -784,7 +786,7 @@ export class UpdatesService {
         message: available ? `В офис приехала версия ${release.version}` : 'У вас свежая версия офиса',
       });
     } catch (error) {
-      this.set({ phase: 'failed', available: undefined, message: (error as Error).message, checkedAt: Date.now() });
+      this.set({ phase: 'failed', available: undefined, message: maskSecrets((error as Error).message), checkedAt: Date.now() });
     }
   }
 
@@ -827,7 +829,7 @@ export class UpdatesService {
     } catch (error) {
       this.set({
         phase: 'failed',
-        message: `Не удалось передать задачу обновления: ${(error as Error).message}`,
+        message: `Не удалось передать задачу обновления: ${maskSecrets((error as Error).message)}`,
       });
     }
   }

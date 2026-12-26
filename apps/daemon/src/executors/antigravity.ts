@@ -31,6 +31,20 @@ const JS_SCRIPT_PATTERN = /\.(?:[cm]?js)$/i;
 
 const TIMESTAMP_COLUMNS = ['updated_at', 'last_modified_at', 'last_modified_time', 'modified_at', 'created_at'] as const;
 const ALLOWED_FLAGS = new Set<string>(ALLOWED_CLI_FLAGS.antigravity);
+const ENV_KEY_INVALID_PATTERN = /[\x00-\x1f\x7f=]/;
+const BLOCKED_EXTRA_ENV_KEYS = new Set([
+  'CLAUDECODE',
+  'CLAUDE_CODE_ENTRYPOINT',
+  'PATH',
+  'PATHEXT',
+  'COMSPEC',
+  'SHELL',
+  'NODE_OPTIONS',
+  'LD_PRELOAD',
+  'LD_LIBRARY_PATH',
+  'DYLD_INSERT_LIBRARIES',
+  'DYLD_LIBRARY_PATH',
+]);
 
 const NOT_FOUND_NOTE = 'Antigravity CLI (agy) не найден. Установите официальный CLI и войдите в аккаунт.';
 const IDE_LAUNCHER_NOTE = 'Указан запуск графического редактора Antigravity, а не CLI (agy). Укажите путь к agy.';
@@ -85,13 +99,14 @@ function isAllowedAgyCommand(cmd: Command): boolean {
 function buildChildEnv(extraEnv?: Record<string, string>): Record<string, string> {
   const env: Record<string, string> = {};
   for (const [key, value] of Object.entries(sanitizedChildEnv())) {
-    if (value !== undefined) env[key] = value;
+    if (typeof value === 'string') env[key] = value;
   }
   if (!extraEnv) return env;
   for (const [key, value] of Object.entries(extraEnv)) {
-    if (typeof value === 'string' && !key.includes('\0') && !value.includes('\0')) {
-      env[key] = value;
-    }
+    if (typeof value !== 'string' || value.includes('\0')) continue;
+    if (!key || ENV_KEY_INVALID_PATTERN.test(key)) continue;
+    if (BLOCKED_EXTRA_ENV_KEYS.has(key.toUpperCase())) continue;
+    env[key] = value;
   }
   return env;
 }
@@ -327,6 +342,12 @@ export class AntigravityExecutor implements Executor {
     captureLimit = 200_000,
     extras?: PrepareExtras,
   ): PreparedRun {
+    if (!task.model || task.model.startsWith('-') || task.model.includes('\0')) {
+      throw new Error('Некорректный ID модели Antigravity');
+    }
+    if (resume !== undefined && (!resume || resume.startsWith('-') || resume.includes('\0'))) {
+      throw new Error('Некорректный идентификатор сессии Antigravity');
+    }
     const baseArgs = [
       '--input-format', 'stream-json',
       '--output-format', 'stream-json',

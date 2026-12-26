@@ -26,7 +26,7 @@ has_supported_node() {
 prepend_path_dir() {
   local dir="$1"
   if [ -d "$dir" ] && [[ ":${PATH:-}:" != *":${dir}:"* ]]; then
-    PATH="${dir}:${PATH:-}"
+    PATH="${dir}${PATH:+:${PATH}}"
     export PATH
   fi
 }
@@ -45,7 +45,9 @@ ensure_node_in_path() {
     "$HOME/.nodenv/shims" \
     "$HOME/.local/bin" \
     "/opt/homebrew/bin" \
-    "/usr/local/bin"; do
+    "/usr/local/bin" \
+    "/home/linuxbrew/.linuxbrew/bin" \
+    "/snap/bin"; do
     if is_supported_node_bin "$candidate/node"; then
       prepend_path_dir "$candidate"
       return 0

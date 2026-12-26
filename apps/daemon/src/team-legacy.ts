@@ -297,7 +297,6 @@ export function createTeamCoordinator(
 
     const collabId = randomUUID();
     const artifactDir = join(options.artifactRoot ?? join(input.cwd, '.land-workspace'), collabId);
-    ensureArtifactDir(artifactDir);
 
     const plannerInstruction = `Составь план решения задачи. Назначь ${input.executor} основным исполнителем: он выполняет большую часть работы по плану и пишет код, если это разрешено. Назначь проверку ${participants.map((p) => p.executor).join(', ')}. Укажи конкретные шаги и критерии проверки. Не меняй файлы. ${ASK_FOR_HANDOFF}`;
     const firstPrompt = cleanPlanner
@@ -308,6 +307,7 @@ export function createTeamCoordinator(
       : { ...input, prompt: trimText(firstPrompt, MAX_PROMPT_CHARS) };
     const task = board.create(firstInput);
     if (task.status === 'failed') throw new Error(task.result ?? 'Не удалось запустить первый ход');
+    ensureArtifactDir(artifactDir);
 
     const author = { executor: input.executor, model: input.model, effort: input.effort, access: input.access };
     const collab: Collaboration = {

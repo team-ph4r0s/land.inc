@@ -120,7 +120,6 @@ function interpretWinTaskkillResult(
   stderr: string | Uint8Array | null | undefined,
 ): string | undefined {
   const exitCode = getNumericCode(error, status);
-  if (exitCode === WIN_TASKKILL_NOT_FOUND) return undefined;
 
   const strCode = getStringCode(error);
   const killed = typeof error === 'object' && error !== null && (error as { killed?: boolean }).killed === true;
@@ -130,6 +129,7 @@ function interpretWinTaskkillResult(
 
   const combined = [decodeTaskkillOutput(stderr), decodeTaskkillOutput(stdout)].filter(Boolean).join('\n');
   if (ACCESS_DENIED_RE.test(combined)) return 'недостаточно прав для завершения процесса';
+  if (exitCode === WIN_TASKKILL_NOT_FOUND) return undefined;
   if (isOnlyNotFoundOutput(combined)) return undefined;
 
   if (exitCode === 1) return 'ошибка или недостаточно прав при завершении процесса (код 1)';

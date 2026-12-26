@@ -31,7 +31,7 @@ const APPLY_TIMEOUT_MS = 120_000;
 
 const NETWORKSETUP = '/usr/sbin/networksetup';
 const OSASCRIPT = '/usr/bin/osascript';
-const MAC_SERVICE_RE = /^(?!-)[\p{L}\p{N} ._()/\-+]{1,128}$/u;
+const MAC_SERVICE_RE = /^(?!-)[\p{L}\p{N} ._()/\-+',]{1,128}$/u;
 const LINUX_IFACE_RE = /^(?!-)[a-zA-Z0-9._:@-]{1,64}$/;
 const LINUX_CONN_RE = /^(?!-)[\p{L}\p{N} ._()/\-:]{1,128}$/u;
 
@@ -107,7 +107,7 @@ function servers(value: unknown, family?: 4 | 6): string[] {
   ) {
     throw new Error('Укажите от одного до восьми IP-адресов DNS нужного семейства, без портов и URL');
   }
-  if (new Set(value).size !== value.length) throw new Error('Адреса DNS не должны повторяться');
+  if (new Set(value.map((s) => s.toLowerCase())).size !== value.length) throw new Error('Адреса DNS не должны повторяться');
   return [...value];
 }
 
@@ -443,12 +443,13 @@ export class LinuxDnsBackend implements DnsBackend {
     if (!tool) {
       throw new Error('На Linux не найдены утилиты nmcli или resolvectl для чтения и изменения DNS.');
     }
+    const env = { ...process.env, LC_ALL: 'C', LANG: 'C' };
     try {
       if (tool === 'nmcli') {
         const { stdout } = await exec(
           'nmcli',
           ['-t', '-f', 'NAME,DEVICE,TYPE,STATE', 'connection', 'show', '--active'],
-          { shell: false, timeout: READ_TIMEOUT_MS, encoding: 'utf8', maxBuffer: 256 * 1024 },
+          { shell: false, timeout: READ_TIMEOUT_MS, encoding: 'utf8', maxBuffer: 256 * 1024, env },
         );
         const conns = parseNmcliConnections(stdout);
         const adapters: Adapter[] = [];
@@ -457,7 +458,7 @@ export class LinuxDnsBackend implements DnsBackend {
           const { stdout: details } = await exec(
             'nmcli',
             ['-t', '-f', 'ipv4.ignore-auto-dns,ipv4.dns,ipv6.ignore-auto-dns,ipv6.dns,IP4.DNS,IP6.DNS', 'connection', 'show', conn.name],
-            { shell: false, timeout: READ_TIMEOUT_MS, encoding: 'utf8', maxBuffer: 128 * 1024 },
+            { shell: false, timeout: READ_TIMEOUT_MS, encoding: 'utf8', maxBuffer: 128 * 1024, env },
           );
           adapters.push({
             id: `nm:${conn.name}`,
@@ -474,6 +475,7 @@ export class LinuxDnsBackend implements DnsBackend {
         timeout: READ_TIMEOUT_MS,
         encoding: 'utf8',
         maxBuffer: 256 * 1024,
+        env,
       });
       return parseResolvectlStatus(stdout);
     } catch {
@@ -509,21 +511,31 @@ export class LinuxDnsBackend implements DnsBackend {
         const connName = live.id.slice(3);
         const device = live.interfaceDescription ?? '';
         if (!LINUX_CONN_RE.test(connName)) throw new Error('Недопустимое имя подключения NetworkManager.');
-        const args = [
+        const buildModifyArgs = (dns: DnsSettings) => [
           'connection', 'modify', connName,
-          'ipv4.dns', target.ipv4.mode === 'manual' ? target.ipv4.servers.join(' ') : '',
-          'ipv4.ignore-auto-dns', target.ipv4.mode === 'manual' ? 'yes' : 'no',
-          'ipv6.dns', target.ipv6.mode === 'manual' ? target.ipv6.servers.join(' ') : '',
-          'ipv6.ignore-auto-dns', target.ipv6.mode === 'manual' ? 'yes' : 'no',
+          'ipv4.dns', dns.ipv4.mode === 'manual' ? dns.ipv4.servers.join(' ') : '',
+          'ipv4.ignore-auto-dns', dns.ipv4.mode === 'manual' ? 'yes' : 'no',
+          'ipv6.dns', dns.ipv6.mode === 'manual' ? dns.ipv6.servers.join(' ') : '',
+          'ipv6.ignore-auto-dns', dns.ipv6.mode === 'manual' ? 'yes' : 'no',
         ];
+        const reapplyArgs = device && LINUX_IFACE_RE.test(device)
+          ? ['device', 'reapply', device]
+          : ['connection', 'up', connName];
+        const execOpts = { shell: false, timeout: READ_TIMEOUT_MS, encoding: 'utf8', maxBuffer: 64 * 1024 } as const;
+        let modified = false;
         try {
-          await exec('nmcli', args, { shell: false, timeout: READ_TIMEOUT_MS, encoding: 'utf8', maxBuffer: 64 * 1024 });
-          if (device && LINUX_IFACE_RE.test(device)) {
-            await exec('nmcli', ['device', 'reapply', device], { shell: false, timeout: READ_TIMEOUT_MS, encoding: 'utf8', maxBuffer: 64 * 1024 });
-          } else {
-            await exec('nmcli', ['connection', 'up', connName], { shell: false, timeout: READ_TIMEOUT_MS, encoding: 'utf8', maxBuffer: 64 * 1024 });
-          }
+          await exec('nmcli', buildModifyArgs(target), execOpts);
+          modified = true;
+          await exec('nmcli', reapplyArgs, execOpts);
         } catch (error) {
+          if (modified && target !== before) {
+            try {
+              await exec('nmcli', buildModifyArgs(before), execOpts);
+              await exec('nmcli', reapplyArgs, execOpts);
+            } catch {
+              throw new Error('Не удалось обновить DNS через nmcli и подтвердить автоматический откат. Проверьте настройки сети Linux.');
+            }
+          }
           if (isPrivilegeError(error)) {
             throw new Error('Для изменения DNS на Linux требуются права администратора (через pkexec или sudo).');
           }
@@ -762,13 +774,15 @@ export function parseWindowsAdapters(stdout: string): Adapter[] {
 function validBackupSettings(value: unknown): boolean {
   const row = record(value);
   if (!row) return false;
-  try {
-    validateFamily(row.ipv4 as DnsFamily | undefined, 4);
-    const ipv6 = row.ipv6 as DnsFamily | undefined;
-    if (ipv6?.mode === 'unknown' && Array.isArray(ipv6.servers) && ipv6.servers.length === 0) {
-      return true;
+  const check = (family: DnsFamily | undefined, ip: 4 | 6) => {
+    if (family?.mode === 'unknown' && Array.isArray(family.servers) && family.servers.length === 0) {
+      return;
     }
-    validateFamily(ipv6, 6);
+    validateFamily(family, ip);
+  };
+  try {
+    check(row.ipv4 as DnsFamily | undefined, 4);
+    check(row.ipv6 as DnsFamily | undefined, 6);
     return true;
   } catch {
     return false;

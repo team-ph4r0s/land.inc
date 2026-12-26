@@ -4,10 +4,10 @@ setlocal
 cd /d "%~dp0"
 
 where node >nul 2>nul
-if errorlevel 1 goto :no_node
+if not "%ERRORLEVEL%"=="0" goto :no_node
 
 node -e "process.exit(Number(process.versions.node.split('.')[0]) >= 24 ? 0 : 1)" >nul 2>nul
-if errorlevel 1 goto :old_node
+if not "%ERRORLEVEL%"=="0" goto :old_node
 
 if not exist "node_modules" goto :no_modules
 

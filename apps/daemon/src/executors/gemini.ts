@@ -1,5 +1,5 @@
-import { readFileSync, statSync } from 'node:fs';
-import { readFile, stat } from 'node:fs/promises';
+import { statSync } from 'node:fs';
+import { stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { ALLOWED_CLI_FLAGS, type ModelOption, type Task, type TaskUsage } from '@land/protocol';
@@ -19,11 +19,9 @@ import type {
 
 const DEFAULT_CAPTURE_LIMIT = 200_000;
 const STDIN_PROMPT_THRESHOLD = 8_000;
-const MAX_AUTH_FILE_BYTES = 128 * 1024;
 const SESSION_ID_PATTERN = /^[0-9a-z][0-9a-z-]{7,63}$/i;
 const AGENT_ID_PATTERN = /^gemini:([0-9a-z][0-9a-z-]{7,63})$/i;
 const ALLOWED_FLAGS = new Set(ALLOWED_CLI_FLAGS.gemini);
-const OAUTH_TOKEN_KEYS = ['access_token', 'refresh_token', 'id_token'] as const;
 const ENV_KEY_INVALID_PATTERN = /[\x00-\x1f\x7f=]/;
 const BLOCKED_EXTRA_ENV_KEYS = new Set([
   'CLAUDECODE',
@@ -53,8 +51,7 @@ export interface GeminiOptions {
   models?: ModelOption[];
 }
 
-type AuthFileKind = 'oauth' | 'accounts';
-type AuthFileState = 'valid' | 'empty' | 'invalid' | 'missing' | 'unreadable';
+type AuthFileState = 'valid' | 'empty' | 'missing' | 'unreadable';
 
 function cloneModels(models: readonly ModelOption[]): ModelOption[] {
   return models.map((model) => ({
@@ -95,40 +92,22 @@ function envAuthResult(): AuthCheckResult | undefined {
   return undefined;
 }
 
-function inspectAuthPayload(raw: string, kind: AuthFileKind): 'valid' | 'empty' | 'invalid' {
-  let parsed: Record<string, unknown> | undefined;
-  try {
-    parsed = record(JSON.parse(raw.replace(/^\uFEFF/, '')));
-  } catch {
-    return 'invalid';
-  }
-  if (!parsed) return 'invalid';
-  if (kind === 'oauth') {
-    return OAUTH_TOKEN_KEYS.some((key) => isNonEmptyString(parsed[key])) ? 'valid' : 'empty';
-  }
-  return isNonEmptyString(parsed.active) ? 'valid' : 'empty';
-}
-
-function inspectAuthFileSync(filePath: string, kind: AuthFileKind): AuthFileState {
+function inspectAuthFileSync(filePath: string): AuthFileState {
   try {
     const info = statSync(filePath);
     if (!info.isFile()) return 'missing';
-    if (info.size === 0) return 'empty';
-    if (info.size > MAX_AUTH_FILE_BYTES) return 'invalid';
-    return inspectAuthPayload(readFileSync(filePath, 'utf8'), kind);
+    return info.size > 0 ? 'valid' : 'empty';
   } catch (error) {
     const code = (error as NodeJS.ErrnoException | null)?.code;
     return code === 'ENOENT' ? 'missing' : 'unreadable';
   }
 }
 
-async function inspectAuthFileAsync(filePath: string, kind: AuthFileKind): Promise<AuthFileState> {
+async function inspectAuthFileAsync(filePath: string): Promise<AuthFileState> {
   try {
     const info = await stat(filePath);
     if (!info.isFile()) return 'missing';
-    if (info.size === 0) return 'empty';
-    if (info.size > MAX_AUTH_FILE_BYTES) return 'invalid';
-    return inspectAuthPayload(await readFile(filePath, 'utf8'), kind);
+    return info.size > 0 ? 'valid' : 'empty';
   } catch (error) {
     const code = (error as NodeJS.ErrnoException | null)?.code;
     return code === 'ENOENT' ? 'missing' : 'unreadable';
@@ -142,7 +121,7 @@ function resolveAuthStates(oauthState: AuthFileState, accountsState: AuthFileSta
   if (accountsState === 'valid') {
     return { state: 'authenticated', authMode: 'subscription-cli', detail: `Найден аккаунт Google Gemini (${displayHomeFile('google_accounts.json')})` };
   }
-  if (oauthState === 'invalid' || oauthState === 'unreadable' || accountsState === 'invalid' || accountsState === 'unreadable') {
+  if (oauthState === 'unreadable' || accountsState === 'unreadable') {
     return { state: 'unknown', authMode: 'unknown', detail: 'Не удалось проверить сохранённые файлы авторизации Gemini CLI' };
   }
   return { state: 'unauthenticated', authMode: 'unknown', detail: unauthenticatedNote() };
@@ -153,8 +132,8 @@ function checkAuthSync(): AuthCheckResult {
   if (fromEnv) return fromEnv;
   const dir = geminiHomeDir();
   return resolveAuthStates(
-    inspectAuthFileSync(join(dir, 'oauth_creds.json'), 'oauth'),
-    inspectAuthFileSync(join(dir, 'google_accounts.json'), 'accounts'),
+    inspectAuthFileSync(join(dir, 'oauth_creds.json')),
+    inspectAuthFileSync(join(dir, 'google_accounts.json')),
   );
 }
 
@@ -290,8 +269,8 @@ export class GeminiExecutor implements Executor {
     if (fromEnv) return fromEnv;
     const dir = geminiHomeDir();
     const [oauthState, accountsState] = await Promise.all([
-      inspectAuthFileAsync(join(dir, 'oauth_creds.json'), 'oauth'),
-      inspectAuthFileAsync(join(dir, 'google_accounts.json'), 'accounts'),
+      inspectAuthFileAsync(join(dir, 'oauth_creds.json')),
+      inspectAuthFileAsync(join(dir, 'google_accounts.json')),
     ]);
     return resolveAuthStates(oauthState, accountsState);
   }

@@ -28,7 +28,7 @@ const ARTIFACT_INLINE = 6_000;
 const ENVELOPE_LIMIT = 95_000;
 const MAX_ITERATIONS = 5;
 const MAX_STEPS = 8;
-const MAX_CONTEXT_CHARS = 4_000_000;
+const MAX_CONTEXT_CHARS = 2_000_000;
 const MAX_TIMEOUT_MS = 24 * 60 * 60_000;
 const MAX_PATH_LIST = 64;
 const MAX_PATH_LEN = 500;
@@ -188,8 +188,20 @@ function validRunsFile(value: unknown): value is SavedRunsFile {
   const data = record(value);
   if (!data || !Array.isArray(data.runs)) return false;
   if (data.presets !== undefined && !Array.isArray(data.presets)) return false;
-  return data.runs.every((r) => { const item = record(r); return !!item && typeof item.id === 'string' && Array.isArray(item.steps); })
-    && (data.presets ?? []).every((p) => { const item = record(p); return !!item && typeof item.id === 'string' && typeof item.name === 'string' && Array.isArray(item.steps); });
+  return data.runs.every((r) => {
+    const item = record(r);
+    if (!item || typeof item.id !== 'string' || !Array.isArray(item.steps)) return false;
+    if (item.status === 'awaiting_approval') {
+      const idx = item.awaitingApprovalStep;
+      if (typeof idx !== 'number' || !Number.isInteger(idx) || idx < 0 || idx >= item.steps.length) {
+        return false;
+      }
+    }
+    return true;
+  }) && (data.presets ?? []).every((p) => {
+    const item = record(p);
+    return !!item && typeof item.id === 'string' && typeof item.name === 'string' && Array.isArray(item.steps);
+  });
 }
 
 function isNonRetryableFailure(task: Task, error: string, stopOnRateLimit = true): boolean {
@@ -307,9 +319,15 @@ export function createTeamRunner(board: RunnerBoard, options: RunnerOptions = {}
   const retryTimers = new Map<string, Map<number, ReturnType<typeof setTimeout>>>();
   const pacingTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const approvedSteps = new Map<string, Set<string>>();
+  const pendingApprovalSteps = new Map<string, number[]>();
   const pendingRevision = new Map<string, number>();
 
   const getPolicy = () => resolveEffectiveOrchestration(options.settings?.());
+  const isShieldEnabled = () => {
+    const s = options.settings?.();
+    return !!s && s.security.shieldEnabled && s.mcp.enabled['agentic-shield'];
+  };
+  const redact = (value: string) => (isShieldEnabled() ? maskSecrets(value) : value);
   const shouldPauseBeforeWrite = (run: TeamRun) =>
     options.settings ? getPolicy().pauseBeforeWrite : run.topology === 'orchestrator';
   const effectiveStepDelayMs = () =>
@@ -453,8 +471,8 @@ export function createTeamRunner(board: RunnerBoard, options: RunnerOptions = {}
       steps.push({ ...lead, ...(lead.advanced ? { advanced: structuredClone(lead.advanced) } : {}), title: `${lead.title}: сборка`.slice(0, 60), kind: 'synthesizer', produces: 'Synthesis', status: 'waiting', attempts: 0 });
     }
     const run: TeamRun = {
-      id: randomUUID(), prompt: input.prompt, cwd: input.cwd, topology: input.topology,
-      anchor: typeof input.anchor === 'string' ? input.anchor.slice(0, 8_000) : '',
+      id: randomUUID(), prompt: redact(input.prompt), cwd: input.cwd, topology: input.topology,
+      anchor: redact(typeof input.anchor === 'string' ? input.anchor.slice(0, 8_000) : ''),
       maxIterations: Math.min(MAX_ITERATIONS, Math.max(1, Math.floor(Number(input.maxIterations) || 3))),
       steps, artifacts: [], checkpoints: [], iteration: 1, status: 'running', createdAt: Date.now(), presetId: input.presetId,
     };
@@ -509,6 +527,8 @@ export function createTeamRunner(board: RunnerBoard, options: RunnerOptions = {}
 
   function finish(run: TeamRun) {
     clearRunTimers(run.id);
+    approvedSteps.delete(run.id);
+    pendingApprovalSteps.delete(run.id);
     Object.assign(run, { status: 'done', finishedAt: Date.now(), current: undefined });
     const product = [...run.artifacts].reverse().find((a) => run.steps[a.stepIndex]?.kind !== 'critic') ?? run.artifacts.at(-1);
     run.result = product?.content;
@@ -518,9 +538,9 @@ export function createTeamRunner(board: RunnerBoard, options: RunnerOptions = {}
     for (const s of run.steps) if (s.status === 'waiting') s.status = 'skipped';
   }
 
-  function advance(run: TeamRun) {
+  function advance(run: TeamRun, explicitNext?: number[]) {
     if (run.status === 'running') {
-      const now = next(run);
+      const now = explicitNext ?? next(run);
       if (!now.length && !busy(run)) {
         finish(run);
       } else {
@@ -535,6 +555,7 @@ export function createTeamRunner(board: RunnerBoard, options: RunnerOptions = {}
           ? now.find((idx) => run.steps[idx]?.access === 'write' && !isStepApproved(run, idx))
           : undefined;
         if (gateIdx !== undefined) {
+          pendingApprovalSteps.set(run.id, [...now]);
           run.status = 'awaiting_approval';
           run.awaitingApprovalStep = gateIdx;
           run.current = gateIdx;
@@ -542,16 +563,26 @@ export function createTeamRunner(board: RunnerBoard, options: RunnerOptions = {}
           changed(run);
           return;
         }
+        pendingApprovalSteps.delete(run.id);
+        const launchWithLimit = (index: number, maxStepsPerRun: number): boolean => {
+          const count = run.steps.reduce((sum, s) => sum + s.attempts, 0);
+          if (count >= maxStepsPerRun) {
+            fail(run, index, `Достигнут лимит запусков шагов (${maxStepsPerRun}) по правилам защиты аккаунтов.`);
+            return false;
+          }
+          launch(run, index);
+          return run.status === 'running';
+        };
         const delayMs = run.artifacts.length > 0 ? computePacedDelayMs(effectiveStepDelayMs()) : 0;
         if (delayMs > 0 && now.length > 0) {
           clearPacingTimer(run.id);
           const timer = setTimeout(() => {
             pacingTimers.delete(run.id);
             if (run.status !== 'running') return;
+            const maxStepsPerRun = getPolicy().maxStepsPerRun;
             for (const index of now) {
               if (run.steps[index]?.status !== 'waiting') continue;
-              launch(run, index);
-              if (run.status !== 'running') break;
+              if (!launchWithLimit(index, maxStepsPerRun)) break;
             }
             changed(run);
           }, delayMs);
@@ -561,8 +592,7 @@ export function createTeamRunner(board: RunnerBoard, options: RunnerOptions = {}
           return;
         }
         for (const index of now) {
-          launch(run, index);
-          if (run.status !== 'running') break;
+          if (!launchWithLimit(index, policy.maxStepsPerRun)) break;
         }
       }
     }
@@ -716,6 +746,8 @@ export function createTeamRunner(board: RunnerBoard, options: RunnerOptions = {}
 
   function fail(run: TeamRun, index: number, reason: string) {
     clearRunTimers(run.id);
+    approvedSteps.delete(run.id);
+    pendingApprovalSteps.delete(run.id);
     for (const [taskId, p] of pending) {
       if (p.runId !== run.id) continue;
       clearPendingTimer(p);
@@ -726,6 +758,8 @@ export function createTeamRunner(board: RunnerBoard, options: RunnerOptions = {}
   function settleStop(run: TeamRun) {
     clearRunTimers(run.id);
     if (hasPendingTask(run.id)) return;
+    approvedSteps.delete(run.id);
+    pendingApprovalSteps.delete(run.id);
     Object.assign(run, { status: 'stopped', reason: STOPPED, finishedAt: Date.now() });
     for (const s of run.steps) if (s.status === 'waiting') s.status = 'skipped';
   }
@@ -743,7 +777,15 @@ export function createTeamRunner(board: RunnerBoard, options: RunnerOptions = {}
 
     if (task.status !== 'done') {
       const userStop = run.status === 'stopping' || (run.status === 'running' && task.status === 'cancelled' && !p.timedOut);
-      if (userStop) run.status = 'stopping';
+      if (userStop && run.status !== 'stopping') {
+        run.status = 'stopping';
+        clearRunTimers(run.id);
+        for (const [sibId, sib] of [...pending]) {
+          if (sib.runId !== run.id) continue;
+          clearPendingTimer(sib);
+          board.cancel?.(sibId);
+        }
+      }
       const error = p.timedOut && task.orphans !== true
         ? `Тайм-аут шага (${Math.round((step.advanced?.timeoutMs ?? 0) / 60_000)} мин)`
         : task.result ?? 'Шаг завершился ошибкой';
@@ -843,8 +885,17 @@ export function createTeamRunner(board: RunnerBoard, options: RunnerOptions = {}
     if (live(run)) throw new Error('Команда ещё работает');
     const step = Number.isInteger(fromStep) ? run.steps[fromStep] : undefined;
     if (!step) throw new Error('Нет такого шага');
-    if (run.topology === 'sequential' && run.steps.slice(0, fromStep).some((s) => s.status !== 'done')) throw new Error('Сначала нужно завершить предыдущие шаги');
+    if ((run.topology === 'sequential' || run.topology === 'orchestrator') && run.steps.slice(0, fromStep).some((s) => s.status !== 'done')) throw new Error('Сначала нужно завершить предыдущие шаги');
     clearRetryTimers(run.id);
+    pendingApprovalSteps.delete(run.id);
+    const approvals = approvedSteps.get(run.id);
+    if (approvals) {
+      for (const key of [...approvals]) {
+        const stepIdx = Number(key.split(':', 1)[0]);
+        if (Number.isInteger(stepIdx) && stepIdx >= fromStep) approvals.delete(key);
+      }
+      if (approvals.size === 0) approvedSteps.delete(run.id);
+    }
     if (override) {
       const executor = override.executor ?? step.executor;
       if (!isExecutor(executor)) throw new Error('Неизвестный исполнитель');
@@ -866,20 +917,34 @@ export function createTeamRunner(board: RunnerBoard, options: RunnerOptions = {}
   function approve(id: string, note?: string): TeamRun {
     const run = find(id);
     if (!run) throw new Error('Запуск не найден');
-    if (run.status !== 'awaiting_approval' || run.awaitingApprovalStep === undefined) {
-      throw new Error('Этот запуск не ожидает подтверждения');
+    if (note !== undefined && typeof note !== 'string') {
+      throw new Error('Некорректный комментарий к подтверждению');
     }
     const stepIndex = run.awaitingApprovalStep;
+    if (
+      run.status !== 'awaiting_approval' ||
+      typeof stepIndex !== 'number' ||
+      !Number.isInteger(stepIndex) ||
+      stepIndex < 0 ||
+      stepIndex >= run.steps.length
+    ) {
+      throw new Error('Этот запуск не ожидает подтверждения');
+    }
     const set = approvedSteps.get(run.id) ?? new Set<string>();
     set.add(approvalKey(stepIndex, run.iteration));
     approvedSteps.set(run.id, set);
-    const trimmedNote = typeof note === 'string' ? note.trim().slice(0, 4_000) : '';
+    const trimmedNote = typeof note === 'string' ? redact(note.trim().slice(0, 4_000)) : '';
     if (trimmedNote) run.approvalNote = trimmedNote;
     else delete run.approvalNote;
+    const savedBatch = pendingApprovalSteps.get(run.id);
+    pendingApprovalSteps.delete(run.id);
+    const dispatchSteps = savedBatch && savedBatch.length > 0 && savedBatch.includes(stepIndex)
+      ? savedBatch
+      : [stepIndex];
     run.status = 'running';
     run.awaitingApprovalStep = undefined;
     run.reason = undefined;
-    advance(run);
+    advance(run, dispatchSteps);
     return structuredClone(run);
   }
 
@@ -889,6 +954,8 @@ export function createTeamRunner(board: RunnerBoard, options: RunnerOptions = {}
     run.awaitingApprovalStep = undefined;
     run.status = 'stopping';
     clearRunTimers(run.id);
+    approvedSteps.delete(run.id);
+    pendingApprovalSteps.delete(run.id);
     for (const [taskId, p] of [...pending].filter(([, entry]) => entry.runId === id)) {
       clearPendingTimer(p);
       board.cancel?.(taskId);

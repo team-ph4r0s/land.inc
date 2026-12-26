@@ -145,6 +145,7 @@ export class TaskBoard extends EventEmitter<{ task: [Task]; stream: [StreamChunk
   private readonly queue: QueuedTask[] = [];
   private draining = false;
   private cooldownDrainTimer?: ReturnType<typeof setTimeout>;
+  private cooldownDrainAt = 0;
   /** Swappable in tests. */
   private killTree = killTree;
   private store: Store;
@@ -493,7 +494,8 @@ export class TaskBoard extends EventEmitter<{ task: [Task]; stream: [StreamChunk
     // The CLI is gone, but if the tree kill failed its children may still be running: do not call that cancelled.
     if (c.kill.error) {
       task.orphans = true;
-      this.finish(task, 'failed', 'Отмена не подтверждена: CLI завершился, но запущенные им процессы могли продолжить работу. Проверьте их в диспетчере задач.');
+      const warning = 'Отмена не подтверждена: CLI завершился, но запущенные им процессы могли продолжить работу. Проверьте их в диспетчере задач.';
+      this.finish(task, 'failed', c.last ? `${c.last}\n\n${warning}` : warning);
     } else {
       this.finish(task, 'cancelled', c.last);
     }
@@ -525,18 +527,27 @@ export class TaskBoard extends EventEmitter<{ task: [Task]; stream: [StreamChunk
   }
 
   private clearCooldownDrain(): void {
-    if (!this.cooldownDrainTimer) return;
-    clearTimeout(this.cooldownDrainTimer);
-    this.cooldownDrainTimer = undefined;
+    if (this.cooldownDrainTimer) {
+      clearTimeout(this.cooldownDrainTimer);
+      this.cooldownDrainTimer = undefined;
+    }
+    this.cooldownDrainAt = 0;
   }
 
   private scheduleCooldownDrain(waitMs: number): void {
-    if (waitMs <= 0) return;
+    if (!Number.isFinite(waitMs) || waitMs <= 0) return;
+    const delayMs = Math.min(2_147_483_647, Math.max(50, Math.round(waitMs) + 50));
+    const targetAt = Date.now() + delayMs;
+    if (this.cooldownDrainTimer && this.cooldownDrainAt > 0 && this.cooldownDrainAt <= targetAt) {
+      return;
+    }
     this.clearCooldownDrain();
+    this.cooldownDrainAt = targetAt;
     this.cooldownDrainTimer = setTimeout(() => {
       this.cooldownDrainTimer = undefined;
+      this.cooldownDrainAt = 0;
       this.drainQueue();
-    }, waitMs + 50);
+    }, delayMs);
     this.cooldownDrainTimer.unref?.();
   }
 
@@ -725,6 +736,7 @@ export class TaskBoard extends EventEmitter<{ task: [Task]; stream: [StreamChunk
       this.procs.delete(task.id);
       this.hangs.stop(task.id);
       this.flushStream(task.id, true);
+      if (task.finishedAt) return;
       const result = output.finish(code, stdout, stderr);
       const cancel = this.cancels.get(task.id);
       if (task.status === 'cancelling' && cancel) {
@@ -803,7 +815,7 @@ export class TaskBoard extends EventEmitter<{ task: [Task]; stream: [StreamChunk
         model: task.model,
         ok: result.ok,
         usage: task.usage,
-        error: result.ok ? undefined : result.text,
+        error: result.ok || !result.text ? undefined : this.redact(result.text),
         rateLimited: result.rateLimited,
         retryAfterMs: result.retryAfterMs,
         windows: result.rateLimitWindows,
@@ -912,7 +924,9 @@ export class TaskBoard extends EventEmitter<{ task: [Task]; stream: [StreamChunk
       this.deltaBuffers.set(taskId, combined);
     }
     if (this.streamTimers.has(taskId)) return;
-    this.streamTimers.set(taskId, setTimeout(() => this.flushStream(taskId, false), STREAM_FLUSH_MS));
+    const timer = setTimeout(() => this.flushStream(taskId, false), STREAM_FLUSH_MS);
+    timer.unref?.();
+    this.streamTimers.set(taskId, timer);
   }
 
   private flushStream(taskId: string, final = false): void {

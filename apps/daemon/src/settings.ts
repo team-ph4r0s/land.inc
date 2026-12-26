@@ -14,12 +14,16 @@ import { homedir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { type AgentService, integer, text, validAdvanced, validAgents } from './agents.ts';
 import { readJson, record, type Validator, writeJson } from './json-store.ts';
+import { isForbiddenPath } from './workspace-path.ts';
 
 export const LAND_HOME = process.env.LAND_HOME ?? join(homedir(), '.land');
 
 const MAX_PATH_LENGTH = 4096;
 const MAX_URL_LENGTH = 2048;
 const MAX_COMPLETED_TASKS = 1_000_000;
+const MAX_META_LIST = 5_000;
+const MAX_PRESETS = 200;
+const MAX_PRESET_STEPS = 12;
 const SHELL_META_RE = /[;&|`$<>\r\n]/;
 const SCRIPT_EXT_RE = /\.(?:exe|cmd|bat|ps1|js|mjs|cjs)$/;
 const PROVIDER_BINARY_RE: Record<Executor, RegExp> = {
@@ -54,6 +58,7 @@ type Rules = { [key: string]: Rule | Rules };
 const oneOf = (...values: unknown[]): Rule => (value) => values.includes(value);
 const bool: Rule = (value) => typeof value === 'boolean';
 const path: Rule = (value) => text(value, MAX_PATH_LENGTH) && (!value || isAbsolute(value));
+const artifactsPath: Rule = (value) => path(value) && (!value || !isForbiddenPath(value as string));
 
 function hasTraversalSegment(raw: string): boolean {
   return raw.split(/[\\/]/).includes('..');
@@ -114,7 +119,7 @@ const rules: Rules = {
     EXECUTOR_IDS.map((id) => [id, { pathOverride: providerPath(id), baseUrl: providerBaseUrl }]),
   ),
   mcp: { enabled: Object.fromEntries(MCP_IDS.map((id) => [id, bool])), compactThresholdChars: (v) => integer(v, 1, 2_000_000) },
-  teams: { maxConcurrentTasks: (v) => integer(v, 1, 8), artifactsDir: path, autosaveDrafts: bool, captureLimitChars: (v) => integer(v, 200_000, 2_000_000) },
+  teams: { maxConcurrentTasks: (v) => integer(v, 1, 8), artifactsDir: artifactsPath, autosaveDrafts: bool, captureLimitChars: (v) => integer(v, 200_000, 2_000_000) },
   security: { shieldEnabled: bool },
   orchestration: {
     policy: oneOf('safe', 'balanced', 'custom'),
@@ -142,9 +147,15 @@ function merge(base: object, input: unknown, schema: Rules, parent = ''): object
     const rule = Object.hasOwn(schema, key) ? schema[key] : undefined;
     if (!rule) throw new Error('Неизвестная настройка ' + name);
     if (field === undefined) continue;
-    if (typeof rule !== 'function') result[key] = merge(record(result[key]) ?? {}, field, rule, name + '.');
-    else if (rule(field)) result[key] = field;
-    else throw new Error('Некорректное значение ' + name);
+    if (typeof rule !== 'function') {
+      result[key] = merge(record(result[key]) ?? {}, field, rule, name + '.');
+    } else if (rule(field)) {
+      if (parent.startsWith('orchestration.softBudgets.') && (field === null || field === 0)) {
+        delete result[key];
+      } else {
+        result[key] = field;
+      }
+    } else throw new Error('Некорректное значение ' + name);
   }
   return result;
 }
@@ -162,23 +173,46 @@ function validMeta(value: unknown): value is ConversationMeta {
     (v.pinned === undefined || typeof v.pinned === 'boolean');
 }
 const validMetaList = (v: unknown): v is ConversationMeta[] =>
-  Array.isArray(v) && v.every(validMeta) && new Set(v.map((meta) => meta.id)).size === v.length;
+  Array.isArray(v) && v.length <= MAX_META_LIST && v.every(validMeta) && new Set(v.map((meta) => meta.id)).size === v.length;
+
+function validPresetTopology(topology: string, steps: Record<string, unknown>[]): boolean {
+  if (steps.length < 1 || steps.length > MAX_PRESET_STEPS) return false;
+  if (topology === 'critic-loop') {
+    return steps[0]?.kind === 'worker' && steps.some((s) => s.kind === 'critic');
+  }
+  if (topology === 'council') {
+    return steps.length >= 3 && steps.at(-1)?.kind === 'synthesizer';
+  }
+  if (topology === 'manager') {
+    return steps.length >= 2 && steps.length < MAX_PRESET_STEPS && steps[0]?.kind === 'manager';
+  }
+  if (topology === 'orchestrator') {
+    return steps.length >= 2;
+  }
+  return topology === 'sequential';
+}
 
 export function validPresets(value: unknown): value is WorkflowPreset[] {
-  return Array.isArray(value) && value.every((item) => {
+  return Array.isArray(value) && value.length <= MAX_PRESETS && value.every((item) => {
     const v = record(item);
-    return !!v && text(v.id, 100, true) && text(v.name, 160, true) && text(v.description, 12_000) &&
-      (v.builtin === undefined || typeof v.builtin === 'boolean') &&
-      typeof v.topology === 'string' && VALID_TOPOLOGIES.includes(v.topology) &&
-      Array.isArray(v.steps) && v.steps.length > 0 && v.steps.every((step: unknown) => {
-        const s = record(step);
-        return !!s && isExecutorId(s.executor) && text(s.title, 160, true) &&
-          text(s.model, 200, false) && (s.model === '' || isCustomModelId(s.model)) &&
-          (s.agentId === undefined || text(s.agentId, 100, true)) && (s.effort === undefined || text(s.effort, 30, true)) &&
-          (s.access === 'read' || s.access === 'write') && typeof s.kind === 'string' && VALID_STEP_KINDS.includes(s.kind) &&
-          typeof s.produces === 'string' && VALID_PRODUCES.includes(s.produces) &&
-          (s.advanced === undefined || validAdvanced(s.advanced, s.executor));
-      });
+    if (!v || !text(v.id, 100, true) || !text(v.name, 160, true) || !text(v.description, 12_000)) return false;
+    if (v.builtin !== undefined && typeof v.builtin !== 'boolean') return false;
+    if (typeof v.topology !== 'string' || !VALID_TOPOLOGIES.includes(v.topology)) return false;
+    if (!Array.isArray(v.steps) || v.steps.length === 0 || v.steps.length > MAX_PRESET_STEPS) return false;
+    const stepRecords: Record<string, unknown>[] = [];
+    for (const step of v.steps) {
+      const s = record(step);
+      if (!s || !isExecutorId(s.executor) || !text(s.title, 160, true)) return false;
+      if (!text(s.model, 200, false) || (s.model !== '' && !isCustomModelId(s.model))) return false;
+      if (s.agentId !== undefined && !text(s.agentId, 100, true)) return false;
+      if (s.effort !== undefined && !text(s.effort, 30, true)) return false;
+      if (s.access !== 'read' && s.access !== 'write') return false;
+      if (typeof s.kind !== 'string' || !VALID_STEP_KINDS.includes(s.kind)) return false;
+      if (typeof s.produces !== 'string' || !VALID_PRODUCES.includes(s.produces)) return false;
+      if (s.advanced !== undefined && !validAdvanced(s.advanced, s.executor)) return false;
+      stepRecords.push(s);
+    }
+    return validPresetTopology(v.topology, stepRecords);
   }) && new Set(value.map((v: WorkflowPreset) => v.id)).size === value.length;
 }
 
@@ -261,7 +295,8 @@ export class SettingsService {
     const v = record(value);
     if (!v || v.format !== 'land-backup' || typeof v.version !== 'string' || !VALID_BACKUP_VERSIONS.has(v.version) ||
       !integer(v.exportedAt, 0, Number.MAX_SAFE_INTEGER) ||
-      !validAgents(v.agents) || !validPresets(v.presets) || !validMetaList(v.conversations)) throw new Error('Некорректный файл резервной копии');
+      !validAgents(v.agents) || !validPresets(v.presets) || v.presets.some((p) => p.builtin === true) ||
+      !validMetaList(v.conversations)) throw new Error('Некорректный файл резервной копии');
     const rawSettings = record(v.settings);
     if (!rawSettings) throw new Error('Некорректные настройки ');
     const previous = this.exportBackup(agents);

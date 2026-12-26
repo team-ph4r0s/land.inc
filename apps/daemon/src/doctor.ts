@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process';
 import { Resolver } from 'node:dns/promises';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, rmdirSync, statfsSync, writeFileSync } from 'node:fs';
 import { createConnection } from 'node:net';
-import { dirname, isAbsolute, join } from 'node:path';
+import { delimiter, dirname, isAbsolute, join } from 'node:path';
 import { promisify } from 'node:util';
 import { DAEMON_PORT, MCP_IDS, type DoctorCheck, type LandSettings, type ProviderAuthState, type ProviderInfo } from '@land/protocol';
 import { AntigravityExecutor } from './executors/antigravity.ts';
@@ -45,6 +45,7 @@ const NETWORK_HOSTS = [
 ] as const;
 
 const SEMVER_PATTERN = /\b(\d+\.\d+\.\d+)\b/;
+const WINDOWS_SHIM_PATTERN = /\.(?:cmd|bat|ps1)$/i;
 const STORE_STUB_PATTERN = /python was not found|microsoft store/i;
 const PYTHON_VERSION_SCRIPT = 'import sys; print(sys.executable); print(f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}")';
 
@@ -296,6 +297,26 @@ async function checkPorts(daemonSpec: PortSpec, officeSpec: PortSpec): Promise<D
   };
 }
 
+function isWindowsShim(path: string): boolean {
+  return process.platform === 'win32' && WINDOWS_SHIM_PATTERN.test(path);
+}
+
+function findDirectBinaryOnPath(name: string): string | undefined {
+  if (process.platform !== 'win32') return onPath(name);
+  const dirs = (process.env.PATH ?? process.env.Path ?? '')
+    .split(delimiter)
+    .map((dir) => dir.replace(/^"|"$/g, '').trim())
+    .filter(Boolean);
+  for (const dir of dirs) {
+    for (const ext of ['.exe', '.com']) {
+      const candidate = join(dir, `${name}${ext}`);
+      if (existsSync(candidate) && !blockedWindowsApps(candidate)) return candidate;
+    }
+  }
+  const fallback = onPath(name);
+  return fallback && !isWindowsShim(fallback) ? fallback : undefined;
+}
+
 function pythonCandidates(): Command[] {
   const raw: Command[] = [];
   const envBin = process.env.LAND_PYTHON_BIN?.trim();
@@ -316,10 +337,10 @@ function pythonCandidates(): Command[] {
     if (blockedWindowsApps(candidate.command)) continue;
     let command = candidate.command;
     if (process.platform === 'win32' && !isAbsolute(command)) {
-      const found = onPath(command);
+      const found = findDirectBinaryOnPath(command);
       if (!found) continue;
       command = found;
-    } else if (isAbsolute(command) && !existsSync(command)) {
+    } else if (isAbsolute(command) && (!existsSync(command) || isWindowsShim(command))) {
       continue;
     }
     const key = `${command}\0${candidate.args.join('\0')}`;
@@ -384,7 +405,7 @@ async function checkPython(syntheticPaths = false): Promise<DoctorCheck> {
 }
 
 async function checkGit(): Promise<DoctorCheck> {
-  const gitBin = process.platform === 'win32' ? onPath('git') : 'git';
+  const gitBin = process.platform === 'win32' ? findDirectBinaryOnPath('git') : 'git';
   if (!gitBin) {
     return {
       id: 'git',
@@ -582,6 +603,7 @@ export class DoctorService {
       return this.providersCache;
     }
     this.providersEpoch += 1;
+    this.providersPending = undefined;
     this.providersCache = this.executors.map((executor) => inspectProviderSync(executor, this.syntheticPaths));
     this.providersCachedAt = Date.now();
     this.providersCacheHasAuth = false;

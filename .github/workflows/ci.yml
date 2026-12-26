@@ -52,3 +52,15 @@ jobs:
       - name: Verify launcher scripts syntax
         if: runner.os != 'Windows'
         run: bash -n start-office.sh start-office.command
+
+      - name: Verify PowerShell scripts syntax
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $tokens = $null
+          $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path 'apps/daemon/src/windows-dns.ps1').Path, [ref]$tokens, [ref]$errors)
+          if ($errors.Count -gt 0) {
+            $errors | ForEach-Object { Write-Error $_.ToString() }
+            exit 1
+          }

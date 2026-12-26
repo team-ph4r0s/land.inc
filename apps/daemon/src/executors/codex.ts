@@ -8,6 +8,7 @@ import { record } from '../json-store.ts';
 import { codexModels } from '../model-catalog.ts';
 import { killTree } from '../process-supervisor.ts';
 import { findCli, headCwd, mtime, safeDir, sanitizedChildEnv } from './files.ts';
+import { escapeTomlString } from './mcp-wire.ts';
 import type { AuthCheckResult, Command, Executor, ExecutorStatus, OutputParser, PrepareExtras, PreparedRun } from './types.ts';
 
 const AUTH_CACHE_TTL_MS = 60_000;
@@ -114,7 +115,7 @@ function childEnv(): Record<string, string> {
 }
 
 function tomlString(value: string): string {
-  return value.replace(/[\r\n]/g, '').replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+  return escapeTomlString(value);
 }
 
 function detectEnvOrFileAuthMode(): 'api-key' | 'subscription-cli' | undefined {
@@ -369,6 +370,12 @@ export class CodexExecutor implements Executor {
     captureLimit = DEFAULT_CAPTURE_LIMIT,
     extras?: PrepareExtras,
   ): PreparedRun {
+    if (!task.model || task.model.startsWith('-') || task.model.includes('\0')) {
+      throw new Error('Некорректный ID модели Codex');
+    }
+    if (resume !== undefined && (!resume || resume.startsWith('-') || resume.includes('\0'))) {
+      throw new Error('Некорректный идентификатор сессии Codex');
+    }
     const args = buildCodexArgs(task, resume, extras);
     return {
       args,

@@ -134,7 +134,7 @@ function Assert-LandDnsSettings($settings,[string[]]$allow=@()){
   $exp=if($f -eq 'ipv4'){[Net.Sockets.AddressFamily]::InterNetwork}else{[Net.Sockets.AddressFamily]::InterNetworkV6}
   foreach($s in $srv){
    $t=[string]$s;$ip=$null
-   if(-not $t -or $t -eq '0.0.0.0' -or $t -eq '::' -or -not [ipaddress]::TryParse($t,[ref]$ip) -or $ip.AddressFamily -ne $exp){throw 'Неверный IP.'}
+   if(-not $t -or $t.Contains('%') -or $t -eq '0.0.0.0' -or $t -eq '::' -or -not [ipaddress]::TryParse($t,[ref]$ip) -or $ip.AddressFamily -ne $exp){throw 'Неверный IP.'}
   }
  }
 }
@@ -185,7 +185,7 @@ function Set-LandDnsSettings($adapter,$settings,$before=$null){
    for($i=1;$i -lt $srv.Count;$i++){Invoke-LandDnsNetsh @('interface',$f,'add','dnsservers',"name=$idx","address=$($srv[$i])","index=$($i+1)",'validate=no')}
   }
  }
- Clear-DnsClientCache
+ try{Clear-DnsClientCache -ErrorAction SilentlyContinue}catch{}
 }
 function Invoke-LandDnsChange($request){
  $mx=[Threading.Mutex]::new($false,'Global\land.inc.dns');$lk=$false

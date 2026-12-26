@@ -126,6 +126,9 @@ export function sanitizeWorkspacePath(targetPath: string, allowedRoot: string): 
   if (isDriveRoot(canonTarget)) {
     throw new Error('Корень диска запрещён');
   }
+  if (hasForbiddenEnvSegment(resolvedTarget) || hasForbiddenEnvSegment(canonTarget)) {
+    throw new Error('Доступ к файлам .env запрещён');
+  }
 
   const relCanon = relative(foldPath(canonRoot), foldPath(canonTarget));
   if (relCanon === '..' || relCanon.startsWith(`..${sep}`) || isAbsolute(relCanon)) {
@@ -140,7 +143,7 @@ export function sanitizeWorkspacePath(targetPath: string, allowedRoot: string): 
   return relResolved === relCanon ? resolvedTarget : canonTarget;
 }
 
-function isUncOrDevicePath(value: string): boolean {
+export function isUncOrDevicePath(value: string): boolean {
   if (/^\\\\/.test(value) || /^\/\/[?.]\//.test(value) || /^[\\/]\?\?[\\/]/.test(value)) return true;
   return process.platform === 'win32' && /^[\\/]{2}/.test(value);
 }

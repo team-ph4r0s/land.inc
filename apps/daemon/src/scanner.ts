@@ -6,6 +6,7 @@ import { basename, delimiter, isAbsolute, join } from 'node:path';
 import type { Executor, ScanCandidate } from '@land/protocol';
 import { stripAnsi } from './ansi.ts';
 import { blockedWindowsApps, cliCommand, compareVersions, sanitizedChildEnv } from './executors/files.ts';
+import { readBoundedText, validateOllamaBaseUrl } from './model-catalog.ts';
 import { killTree } from './process-supervisor.ts';
 
 /**
@@ -19,20 +20,20 @@ const CASE_INSENSITIVE_FS = win || mac;
 const PROBE_TIMEOUT_MS = 5_000;
 const OLLAMA_HTTP_TIMEOUT_MS = 1_500;
 const OLLAMA_HTTP_ORIGIN = 'http://127.0.0.1:11434';
-const OLLAMA_HTTP_TAGS_URL = `${OLLAMA_HTTP_ORIGIN}/api/tags`;
+const OLLAMA_HTTP_MAX_BYTES = 2 * 1024 * 1024;
 const MAX_PROBE_OUTPUT_CHARS = 128 * 1024;
 const MAX_CANDIDATES = 20;
 const SKIP = new Set(['node_modules', '.git', '$recycle.bin', 'windowsapps', 'cache', 'code cache', 'gpucache']);
 const VERSION_RE = /\b\d+\.\d+\.\d+(?:[-+][\w.-]+)?/;
 const SEMVER_DIR_RE = /^v?(\d+\.\d+(?:\.\d+)?)(?:-([\w.-]+))?(?:\+[\w.-]+)?$/i;
 const DESKTOP_AGY_DIR_RE = /[\\/](?:Programs[\\/]Antigravity(?: IDE)?|Antigravity(?: IDE)?\.app)(?:[\\/]|$)/i;
-const AGY_BIN_RE = /^agy(?:\.(?:exe|cmd|bat))?$/i;
+const AGY_BIN_RE = /^agy(?:\.(?:exe|com|cmd|bat|ps1))?$/i;
 const DESKTOP_IDE_HELP_RE = /--new-window\b|--reuse-window\b|--install-extension\b|--disable-extensions\b|--user-data-dir\b/i;
 const AGY_HELP_RE = /--input-format\b|^\s*models(?:\s|$)|\bagy\s+models\b/im;
 const AGY_MODELS_HELP_RE = /--input-format\b|^\s*models(?:\s|$)|\bagy\s+models\b|\bavailable models\b|\blist(?:s|ing)?\s+(?:available\s+)?models\b/im;
 
 function safeRealpath(path: string): string | undefined {
-  try { return realpathSync(path); } catch { return undefined; }
+  try { return realpathSync.native(path); } catch { return undefined; }
 }
 
 function normalizeFsKey(path: string): string {
@@ -50,12 +51,7 @@ function compareSemverDesc(a: string, b: string): number {
   const pb = parseSemver(b);
   if (pa && !pb) return -1;
   if (!pa && pb) return 1;
-  if (!pa || !pb) return compareVersions(b, a);
-  const core = compareVersions(pb.core, pa.core);
-  if (core !== 0) return core;
-  if (!pa.prerelease && pb.prerelease) return -1;
-  if (pa.prerelease && !pb.prerelease) return 1;
-  return pb.prerelease.localeCompare(pa.prerelease);
+  return compareVersions(b, a);
 }
 
 function extractPathVersion(path: string): string | undefined {
@@ -216,12 +212,12 @@ async function pool<T, R>(items: T[], width: number, run: (item: T, index: numbe
 
 interface Spec { name: string; names: readonly string[]; packages: readonly string[] }
 export const SPECS: Record<Executor, Spec> = {
-  claude: { name: 'claude', names: ['claude', 'claude.exe', 'claude.cmd', 'claude.bat'], packages: ['@anthropic-ai/claude-code'] },
-  codex: { name: 'codex', names: ['codex', 'codex.exe', 'codex.cmd', 'codex.bat'], packages: ['@openai/codex'] },
-  antigravity: { name: 'agy', names: ['agy', 'agy.exe', 'agy.cmd', 'agy.bat'], packages: ['agy', '@google/agy', '@google/antigravity'] },
-  gemini: { name: 'gemini', names: ['gemini', 'gemini.exe', 'gemini.cmd', 'gemini.bat'], packages: ['@google/gemini-cli'] },
-  ollama: { name: 'ollama', names: ['ollama', 'ollama.exe'], packages: [] },
-  devin: { name: 'devin', names: ['devin', 'devin.exe', 'devin.cmd', 'devin.bat'], packages: [] },
+  claude: { name: 'claude', names: ['claude', 'claude.exe', 'claude.cmd', 'claude.bat', 'claude.com', 'claude.ps1'], packages: ['@anthropic-ai/claude-code'] },
+  codex: { name: 'codex', names: ['codex', 'codex.exe', 'codex.cmd', 'codex.bat', 'codex.com', 'codex.ps1'], packages: ['@openai/codex'] },
+  antigravity: { name: 'agy', names: ['agy', 'agy.exe', 'agy.cmd', 'agy.bat', 'agy.com', 'agy.ps1'], packages: ['agy', '@google/agy', '@google/antigravity'] },
+  gemini: { name: 'gemini', names: ['gemini', 'gemini.exe', 'gemini.cmd', 'gemini.bat', 'gemini.com', 'gemini.ps1'], packages: ['@google/gemini-cli'] },
+  ollama: { name: 'ollama', names: ['ollama', 'ollama.exe', 'ollama.com'], packages: [] },
+  devin: { name: 'devin', names: ['devin', 'devin.exe', 'devin.cmd', 'devin.bat', 'devin.com', 'devin.ps1'], packages: [] },
 };
 
 /** A folder to look in: `depth` 0 checks only the folder itself. */
@@ -238,14 +234,30 @@ function msixClaudeDirs(local: string): string[] {
   }
 }
 
+function cleanEnvDir(raw: string | undefined): string | undefined {
+  const trimmed = raw?.trim();
+  if (!trimmed) return undefined;
+  const unquoted = trimmed.length >= 2 && (
+    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'"))
+  ) ? trimmed.slice(1, -1).trim() : trimmed;
+  return unquoted || undefined;
+}
+
 export function places(executor: Executor, env: NodeJS.ProcessEnv = process.env, home = homedir()): Place[] {
-  const local = env.LOCALAPPDATA ?? join(home, 'AppData', 'Local');
-  const roaming = env.APPDATA ?? join(home, 'AppData', 'Roaming');
+  const local = cleanEnvDir(env.LOCALAPPDATA) ?? join(home, 'AppData', 'Local');
+  const roaming = cleanEnvDir(env.APPDATA) ?? join(home, 'AppData', 'Roaming');
+  const programFiles = cleanEnvDir(env.ProgramFiles);
+  const voltaHome = cleanEnvDir(env.VOLTA_HOME);
+  const nvmHome = cleanEnvDir(env.NVM_HOME);
+  const nvmDir = cleanEnvDir(env.NVM_DIR);
+  const fnmDir = cleanEnvDir(env.FNM_DIR);
+  const asdfDataDir = cleanEnvDir(env.ASDF_DATA_DIR);
   const list: Place[] = [];
   const seen = new Set<string>();
   const add = (source: string, depth: number, ...dirs: (string | undefined)[]) => {
     for (const raw of dirs) {
-      const dir = raw?.replace(/^"|"$/g, '').trim();
+      const dir = cleanEnvDir(raw);
       if (!dir || !isAbsolute(dir)) continue;
       const key = `${depth}\0${normalizeFsKey(dir)}`;
       if (seen.has(key)) continue;
@@ -253,22 +265,22 @@ export function places(executor: Executor, env: NodeJS.ProcessEnv = process.env,
       list.push({ dir, depth, source });
     }
   };
-  add('PATH', 0, ...(env.PATH ?? '').split(delimiter));
+  add('PATH', 0, ...(env.PATH ?? env.Path ?? '').split(delimiter));
   if (win) {
     add('npm', 0,
       join(roaming, 'npm'), join(local, 'npm'), env.NVM_SYMLINK,
-      env.VOLTA_HOME && join(env.VOLTA_HOME, 'bin'), join(home, '.volta', 'bin'), join(local, 'Volta', 'bin'),
+      voltaHome && join(voltaHome, 'bin'), join(home, '.volta', 'bin'), join(local, 'Volta', 'bin'),
       env.PNPM_HOME, join(local, 'pnpm'), join(home, '.bun', 'bin'),
       join(home, 'scoop', 'shims'), join(local, 'Microsoft', 'WinGet', 'Links'),
-      join(home, '.cargo', 'bin'), env.ProgramFiles && join(env.ProgramFiles, 'nodejs'));
-    add('nvm', 1, env.NVM_HOME ?? join(roaming, 'nvm'));
+      join(home, '.cargo', 'bin'), programFiles && join(programFiles, 'nodejs'));
+    add('nvm', 1, nvmHome ?? join(roaming, 'nvm'));
     add('scoop', 2, join(home, 'scoop', 'apps', SPECS[executor].name));
   } else {
-    const rawXdgData = env.XDG_DATA_HOME?.replace(/^"|"$/g, '').trim();
+    const rawXdgData = cleanEnvDir(env.XDG_DATA_HOME);
     const xdgData = rawXdgData && isAbsolute(rawXdgData) ? rawXdgData : undefined;
-    const nvmRoots = [...new Set([env.NVM_DIR, join(home, '.nvm')].filter((dir): dir is string => !!dir))];
+    const nvmRoots = [...new Set([nvmDir, join(home, '.nvm')].filter((dir): dir is string => !!dir))];
     const fnmRoots = [...new Set([
-      env.FNM_DIR,
+      fnmDir,
       join(home, '.fnm'),
       join(home, '.local', 'share', 'fnm'),
       xdgData && join(xdgData, 'fnm'),
@@ -278,9 +290,10 @@ export function places(executor: Executor, env: NodeJS.ProcessEnv = process.env,
       join(home, '.npm-global', 'bin'), join(home, '.local', 'bin'),
       env.PNPM_HOME, mac ? join(home, 'Library', 'pnpm') : join(home, '.local', 'share', 'pnpm'),
       xdgData && join(xdgData, 'pnpm'),
-      env.VOLTA_HOME && join(env.VOLTA_HOME, 'bin'), join(home, '.volta', 'bin'),
+      voltaHome && join(voltaHome, 'bin'), join(home, '.volta', 'bin'),
       join(home, '.bun', 'bin'), join(home, '.cargo', 'bin'),
-      join(home, '.local', 'share', 'mise', 'shims'), xdgData && join(xdgData, 'mise', 'shims'), join(home, '.asdf', 'shims'),
+      join(home, '.local', 'share', 'mise', 'shims'), xdgData && join(xdgData, 'mise', 'shims'),
+      asdfDataDir && join(asdfDataDir, 'shims'), join(home, '.asdf', 'shims'),
       ...(mac
         ? ['/opt/homebrew/bin', '/usr/local/bin']
         : ['/usr/local/bin', '/home/linuxbrew/.linuxbrew/bin', '/snap/bin', '/var/lib/flatpak/exports/bin', join(home, '.local', 'share', 'flatpak', 'exports', 'bin'), xdgData && join(xdgData, 'flatpak', 'exports', 'bin')]));
@@ -321,7 +334,7 @@ export function places(executor: Executor, env: NodeJS.ProcessEnv = process.env,
       add('Gemini CLI', 1, join(home, '.gemini', 'bin'));
     }
   } else if (executor === 'ollama') {
-    if (win) add('Ollama', 2, join(local, 'Programs', 'Ollama'));
+    if (win) add('Ollama', 2, join(local, 'Programs', 'Ollama'), programFiles && join(programFiles, 'Ollama'));
     else if (mac) add('Ollama', 2, '/Applications/Ollama.app/Contents/Resources');
     if (!win) add('Ollama', 0, '/usr/local/bin', '/opt/homebrew/bin');
   } else if (executor === 'devin') {
@@ -339,8 +352,14 @@ export function places(executor: Executor, env: NodeJS.ProcessEnv = process.env,
 }
 
 function executableNames(spec: Spec): string[] {
-  if (!win) return spec.names.filter((n) => !/\.(?:exe|cmd|bat)$/i.test(n));
-  const rank = (n: string) => n.endsWith('.exe') ? 0 : n.endsWith('.cmd') ? 1 : n.endsWith('.bat') ? 2 : 3;
+  if (!win) return spec.names.filter((n) => !/\.(?:exe|cmd|bat|com|ps1)$/i.test(n));
+  const rank = (n: string) =>
+    n.endsWith('.exe') ? 0
+      : n.endsWith('.com') ? 1
+        : n.endsWith('.cmd') ? 2
+          : n.endsWith('.bat') ? 3
+            : n.endsWith('.ps1') ? 4
+              : 5;
   return [...spec.names].sort((a, b) => rank(a.toLowerCase()) - rank(b.toLowerCase()));
 }
 
@@ -447,18 +466,28 @@ export async function scanExecutor(executor: Executor, env: NodeJS.ProcessEnv = 
 }
 
 /** Checks whether the local Ollama HTTP daemon is reachable without failing when absent. */
-export async function probeOllamaHttp(timeoutMs = OLLAMA_HTTP_TIMEOUT_MS): Promise<ScanCandidate | undefined> {
+export async function probeOllamaHttp(
+  timeoutMs = OLLAMA_HTTP_TIMEOUT_MS,
+  baseUrl = OLLAMA_HTTP_ORIGIN,
+): Promise<ScanCandidate | undefined> {
+  const validated = validateOllamaBaseUrl(baseUrl);
+  if (!validated.url) return undefined;
+  const origin = validated.url.replace(/\/api\/tags$/, '');
   try {
-    const response = await fetch(OLLAMA_HTTP_TAGS_URL, {
+    const response = await fetch(validated.url, {
       method: 'GET',
       headers: { accept: 'application/json' },
       signal: AbortSignal.timeout(timeoutMs),
       redirect: 'error',
     });
     if (!response.ok) return undefined;
-    const body = await response.json() as { models?: unknown };
+    const contentLength = Number(response.headers.get('content-length'));
+    if (Number.isFinite(contentLength) && contentLength > OLLAMA_HTTP_MAX_BYTES) return undefined;
+    const raw = await readBoundedText(response, OLLAMA_HTTP_MAX_BYTES);
+    if (raw === null) return undefined;
+    const body = JSON.parse(raw) as { models?: unknown };
     if (!body || typeof body !== 'object' || !Array.isArray(body.models)) return undefined;
-    return { executor: 'ollama', path: OLLAMA_HTTP_ORIGIN, source: 'Ollama HTTP', works: true };
+    return { executor: 'ollama', path: origin, source: 'Ollama HTTP', works: true };
   } catch {
     return undefined;
   }

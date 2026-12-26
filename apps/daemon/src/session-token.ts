@@ -1,7 +1,7 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 
 const TOKEN_BYTES = 32;
-const MIN_BOOTSTRAP_LENGTH = 16;
+const MIN_BOOTSTRAP_LENGTH = 32;
 const MAX_REQUEST_URL_LENGTH = 4096;
 const LOOPBACK_ORIGIN = 'http://127.0.0.1';
 const CONTROL_CHAR_PATTERN = /[\x00-\x1f\x7f]/;
@@ -18,6 +18,9 @@ function resolveInitialToken(candidate: unknown): string {
   if (typeof candidate === 'string') {
     const trimmed = candidate.trim();
     if (trimmed.length >= MIN_BOOTSTRAP_LENGTH) return trimmed;
+    if (trimmed.length > 0) {
+      console.warn(`[land] LAND_BOOTSTRAP_SECRET короче ${MIN_BOOTSTRAP_LENGTH} символов — сгенерирован случайный токен сессии.`);
+    }
   }
   return randomBytes(TOKEN_BYTES).toString('base64url');
 }

@@ -32,6 +32,7 @@ export class ClaudeAdapter {
   private root: string;
   private files = new Map<string, Tracked>();
   private watching = false;
+  private timer?: ReturnType<typeof setInterval>;
 
   private store: Store;
 
@@ -42,6 +43,7 @@ export class ClaudeAdapter {
   }
 
   start(): void {
+    if (this.timer) return;
     if (!existsSync(this.root)) {
       console.log(`[claude] ${this.root} пока не найден, буду проверять автоматически`);
     } else {
@@ -49,7 +51,15 @@ export class ClaudeAdapter {
       console.log(`[claude] слежу за ${this.root}`);
     }
     this.poll();
-    setInterval(() => this.poll(), POLL_MS).unref();
+    this.timer = setInterval(() => this.poll(), POLL_MS);
+    this.timer.unref();
+  }
+
+  stop(): void {
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = undefined;
+    }
   }
 
   private poll(): void {

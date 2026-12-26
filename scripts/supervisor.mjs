@@ -1,6 +1,6 @@
 import { fork, spawn, execFile } from 'node:child_process';
 import { mkdirSync, readFileSync, writeFileSync, renameSync, copyFileSync, existsSync, realpathSync, appendFileSync, rmSync } from 'node:fs';
-import { join, relative, resolve, isAbsolute } from 'node:path';
+import { join, relative, resolve, isAbsolute, sep } from 'node:path';
 import { homedir } from 'node:os';
 import { createServer } from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -23,6 +23,7 @@ const DATA_FILES = Object.freeze([
   'presets.json', 'presets.json.tmp', 'presets.json.bak',
   'conversations.json', 'conversations.json.tmp', 'conversations.json.bak',
   'dns-backups.json', 'dns-backups.json.tmp', 'dns-backups.json.bak',
+  'usage.json', 'usage.json.tmp', 'usage.json.bak',
 ]);
 
 function parsePort(rawValue, fallback, label) {
@@ -34,24 +35,31 @@ function parsePort(rawValue, fallback, label) {
   return port;
 }
 
-async function assertPortFree(port, label, envName) {
+async function probePortFree(port, host, label, envName, optional = false) {
   await new Promise((resolvePort, rejectPort) => {
     const server = createServer();
     server.unref();
     server.once('error', (error) => {
-      if (error?.code === 'EADDRINUSE') {
+      if (optional && (error?.code === 'EADDRNOTAVAIL' || error?.code === 'EAFNOSUPPORT')) {
+        resolvePort();
+      } else if (error?.code === 'EADDRINUSE') {
         rejectPort(new Error(`Порт ${port} (${label}) уже занят. Закройте другой процесс или укажите свободный порт в ${envName}.`));
       } else {
         rejectPort(new Error(`Не удалось проверить порт ${port} (${label}): ${error?.message ?? error}`));
       }
     });
-    server.listen(port, '127.0.0.1', () => {
+    server.listen(port, host, () => {
       server.close((closeError) => {
         if (closeError) rejectPort(new Error(`Не удалось освободить проверочный сокет порта ${port}: ${closeError.message}`));
         else resolvePort();
       });
     });
   });
+}
+
+async function assertPortFree(port, label, envName) {
+  await probePortFree(port, '127.0.0.1', label, envName, false);
+  await probePortFree(port, '::1', label, envName, true);
 }
 
 function sendPosixSignal(child, signal, log) {
@@ -73,13 +81,11 @@ function killWindowsTree(child, onDone, log) {
   execFile('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true }, (error) => {
     if (!error) return;
     // Exit code 128 indicates the target process has already exited.
-    if (error.code === 128) {
-      onDone();
-      return;
-    }
-    if (child.exitCode === null && child.signalCode === null) {
+    if (error.code !== 128 && child.exitCode === null && child.signalCode === null) {
       log(`Ошибка остановки процесса ${child.pid}: ${error.message}`);
+      try { child.kill(); } catch { }
     }
+    onDone();
   });
 }
 
@@ -175,7 +181,7 @@ export function installedRoot(base, fallback, key = 'active') {
     const saved = JSON.parse(readFileSync(join(base, 'active.json'), 'utf8'));
     const root = realpathSync(saved[key]);
     const rel = relative(realpathSync(join(base, 'versions')), root);
-    if (!rel || isAbsolute(rel) || rel.startsWith('..') || resolve(root) === resolve(fallback) || !validVersion(version(root))) return fallback;
+    if (!rel || isAbsolute(rel) || rel === '..' || rel.startsWith(`..${sep}`) || resolve(root) === resolve(fallback) || !validVersion(version(root))) return fallback;
     return root;
   } catch { return fallback; }
 }
@@ -201,7 +207,9 @@ export async function startOffice(options = {}) {
   };
   const log = (message) => {
     console.log(`[update] ${message}`);
-    appendFileSync(join(base, 'update.log'), `${new Date().toISOString()} ${message}\n`);
+    try {
+      appendFileSync(join(base, 'update.log'), `${new Date().toISOString()} ${message}\n`);
+    } catch { }
   };
   const sendStatus = (patch) => {
     if (daemon?.connected) daemon.send({ type: 'office.update.status', patch });
@@ -231,9 +239,7 @@ export async function startOffice(options = {}) {
       log('Сборка apps/office/dist не найдена, запускаем Vite для разработки.');
     }
     const daemonPort = parsePort(process.env.LAND_PORT, DEFAULT_DAEMON_PORT, 'демона');
-    const officePort = useBuiltDist
-      ? DEFAULT_OFFICE_PORT
-      : parsePort(process.env.LAND_OFFICE_PORT, DEFAULT_OFFICE_PORT, 'интерфейса');
+    const officePort = parsePort(process.env.LAND_OFFICE_PORT, DEFAULT_OFFICE_PORT, 'интерфейса');
     if (!useBuiltDist && daemonPort === officePort) {
       throw new Error('Порты демона и интерфейса совпадают. Укажите разные значения LAND_PORT и LAND_OFFICE_PORT.');
     }
@@ -245,12 +251,18 @@ export async function startOffice(options = {}) {
       ...process.env,
       LAND_LAUNCH_ROOT: launchRoot,
       LAND_PORT: String(daemonPort),
-      LAND_OFFICE_PORT: String(useBuiltDist ? (process.env.LAND_OFFICE_PORT || DEFAULT_OFFICE_PORT) : officePort),
+      LAND_OFFICE_PORT: String(officePort),
       ...(booting ? { LAND_UPDATE_BOOTING: '1' } : {}),
     };
     const args = process.argv.includes('--demo') ? ['--demo'] : [];
     if (process.argv.includes('--fake-agents')) args.push('--fake-agents', '--no-real');
-    daemon = fork(join(target, 'apps/daemon/src/main.ts'), args, { cwd: target, stdio: ['inherit', 'inherit', 'inherit', 'ipc'], env, detached: process.platform !== 'win32' });
+    daemon = fork(join(target, 'apps/daemon/src/main.ts'), args, {
+      cwd: target,
+      stdio: ['inherit', 'inherit', 'inherit', 'ipc'],
+      env,
+      detached: process.platform !== 'win32',
+      execArgv: ['--disable-warning=ExperimentalWarning'],
+    });
     const nextChildren = [daemon];
     if (!useBuiltDist) {
       const vite = spawn(

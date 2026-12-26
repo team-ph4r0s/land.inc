@@ -289,7 +289,7 @@ const SECRET_TOKEN_PATTERN = new RegExp([
 const PRIVATE_KEY_PATTERN = /(-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----)[\s\S]*?(-----END [A-Z0-9 ]*PRIVATE KEY-----)/g;
 const BEARER_PATTERN = /(\bBearer\s+)[A-Za-z0-9._~+/=-]{12,}/gi;
 const URL_CREDENTIAL_PATTERN = /(\b[a-z][a-z0-9+.-]*:\/\/[^:\s/?#@]+:)((?!\[СЕКРЕТ СКРЫТ\])[^@\s/?#]+)(@)/gi;
-const ENV_SECRET_PATTERN = /(\b(?:ANTHROPIC_API_KEY|OPENAI_API_KEY|GEMINI_API_KEY|GOOGLE_API_KEY|GITHUB_TOKEN|GH_TOKEN|GITLAB_TOKEN|SLACK_TOKEN|STRIPE_SECRET_KEY|NPM_TOKEN|PYPI_TOKEN|HF_TOKEN|AWS_SECRET_ACCESS_KEY|DATABASE_URL|DB_PASSWORD|SECRET_KEY|CLIENT_SECRET)\s*[:=]\s*["']?)((?!\[СЕКРЕТ СКРЫТ\])[^\s"',;}\r\n]{8,})/gi;
+const ENV_SECRET_PATTERN = /(\b(?:ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|OPENAI_API_KEY|CODEX_API_KEY|DEVIN_API_KEY|GEMINI_API_KEY|GOOGLE_API_KEY|GITHUB_TOKEN|GH_TOKEN|GITLAB_TOKEN|SLACK_TOKEN|STRIPE_SECRET_KEY|NPM_TOKEN|PYPI_TOKEN|HF_TOKEN|AWS_SECRET_ACCESS_KEY|AWS_SESSION_TOKEN|ACCESS_TOKEN|REFRESH_TOKEN|SESSION_SECRET|JWT_SECRET|DATABASE_URL|REDIS_URL|DB_PASSWORD|PGPASSWORD|SECRET_KEY|CLIENT_SECRET|API_KEY)\s*[:=]\s*["']?)((?!\[СЕКРЕТ СКРЫТ\])[^\s"',;}\r\n]{8,})/gi;
 const JSON_SECRET_PATTERN = /("(?:api[_-]?key|api[_-]?secret|access[_-]?token|auth[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|private[_-]?key|secret[_-]?key|secret|password|passwd|token|gemini[_-]?api[_-]?key|google[_-]?api[_-]?key|anthropic[_-]?api[_-]?key|openai[_-]?api[_-]?key|gh[_-]?token|github[_-]?token|database[_-]?url)"\s*:\s*")((?!\[СЕКРЕТ СКРЫТ\])(?:\\.|[^"\\]){8,})(")/gi;
 
 export function maskSecrets(text: string): string {
@@ -342,8 +342,19 @@ function isBenignRelativeReference(prompt: string, rawToken: string, index: numb
   return !last.includes('.') && segments.every((segment) => /^[\w@.-]+$/.test(segment));
 }
 
+const CASE_INSENSITIVE_FS = process.platform === 'win32' || process.platform === 'darwin';
+
+function isUncOrDevicePath(value: string): boolean {
+  if (/^\\\\/.test(value) || /^\/\/[?.]\//.test(value) || /^[\\/]\?\?[\\/]/.test(value)) return true;
+  return process.platform === 'win32' && /^[\\/]{2}/.test(value);
+}
+
+function foldPath(value: string): string {
+  return CASE_INSENSITIVE_FS ? value.toLowerCase() : value;
+}
+
 const within = (root: string, target: string) => {
-  const path = relative(root, target);
+  const path = relative(foldPath(root), foldPath(target));
   return path !== '..' && !path.startsWith('..' + sep) && !isAbsolute(path);
 };
 
@@ -371,11 +382,20 @@ function realPathNearest(target: string): string {
 }
 
 export function attachmentPath(cwd: string, attachment: string): string {
-  if (typeof attachment !== 'string' || !attachment || attachment.includes('\0')) throw new Error('Некорректный путь вложения');
+  if (typeof attachment !== 'string' || !attachment || attachment.includes('\0') || isUncOrDevicePath(attachment)) {
+    throw new Error('Некорректный путь вложения');
+  }
+  if (typeof cwd !== 'string' || !cwd || cwd.includes('\0') || isUncOrDevicePath(cwd)) {
+    throw new Error('Некорректный путь проекта');
+  }
   const root = realpathSync(cwd);
-  const candidate = realPathNearest(resolve(root, attachment));
+  const resolvedCandidate = resolve(root, attachment);
+  if (isUncOrDevicePath(resolvedCandidate)) throw new Error('Некорректный путь вложения');
+  const candidate = realPathNearest(resolvedCandidate);
+  if (isUncOrDevicePath(candidate)) throw new Error('Некорректный путь вложения');
   if (!within(root, candidate)) throw new Error('Вложение находится за пределами папки проекта');
   const path = realpathSync(candidate);
+  if (isUncOrDevicePath(path)) throw new Error('Некорректный путь вложения');
   if (!within(root, path)) throw new Error('Вложение находится за пределами папки проекта');
   const file = statSync(path);
   if (!file.isFile() || file.size > MAX_ATTACHMENT_BYTES) throw new Error('Вложение должно быть файлом размером не более 20 МБ');

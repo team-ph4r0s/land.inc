@@ -1,6 +1,6 @@
 import { readdirSync, statSync, existsSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, join, resolve, win32 } from 'node:path';
+import { basename, isAbsolute, join, resolve, win32 } from 'node:path';
 import type { RateLimitWindow } from '@land/protocol';
 import type { Store } from '../store.ts';
 import { JsonlTail } from '../tail.ts';
@@ -57,6 +57,8 @@ export class CodexAdapter {
   private lastDiscover = 0;
   private polling = false;
   private watching = false;
+  private timer?: ReturnType<typeof setInterval>;
+  private lastQuotaAt = -Infinity;
 
   private store: Store;
   private onQuota?: (windows: RateLimitWindow[]) => void;
@@ -67,6 +69,7 @@ export class CodexAdapter {
   }
 
   start(): void {
+    if (this.timer) return;
     if (!existsSync(this.home)) {
       console.log(`[codex] ${this.home} пока не найден, буду проверять автоматически`);
     } else {
@@ -74,7 +77,15 @@ export class CodexAdapter {
       console.log(`[codex] слежу за ${this.home}`);
     }
     void this.poll();
-    setInterval(() => void this.poll(), POLL_MS).unref();
+    this.timer = setInterval(() => void this.poll(), POLL_MS);
+    this.timer.unref();
+  }
+
+  stop(): void {
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = undefined;
+    }
   }
 
   private async poll(): Promise<void> {
@@ -90,6 +101,13 @@ export class CodexAdapter {
         this.lastDiscover = now;
         await this.discover(now);
       }
+      const quotaBatch: { latest?: { at: number; windows: RateLimitWindow[] } } = {};
+      const captureQuota = (at: number, windows: RateLimitWindow[]) => {
+        if (at < this.lastQuotaAt) return;
+        if (!quotaBatch.latest || at >= quotaBatch.latest.at) {
+          quotaBatch.latest = { at, windows };
+        }
+      };
       for (const t of this.files.values()) {
         const recs = t.tail.read() as Rec[];
         if (!recs.length) continue;
@@ -103,10 +121,14 @@ export class CodexAdapter {
         }
         if (t.muted) {
           // The user picked up an imported thread in Codex: it is a real agent now.
-          this.apply(t, { ...t.muted, timestamp: recs[0].timestamp });
+          this.apply(t, { ...t.muted, timestamp: recs[0].timestamp }, captureQuota);
           t.muted = undefined;
         }
-        for (const rec of recs) this.apply(t, rec);
+        for (const rec of recs) this.apply(t, rec, captureQuota);
+      }
+      if (quotaBatch.latest) {
+        this.lastQuotaAt = quotaBatch.latest.at;
+        this.onQuota?.(quotaBatch.latest.windows);
       }
     } catch (err) {
       console.error('[codex] poll error:', err);
@@ -194,7 +216,8 @@ export class CodexAdapter {
             const updated = rawUpdated < 1e12 ? rawUpdated * 1000 : rawUpdated;
             if (Number.isFinite(updated) && now - updated < RECENT_MS && r.rollout_path) {
               const rawPath = String(r.rollout_path);
-              out.set(canonicalPath(rawPath), { path: rawPath, title: typeof r.title === 'string' ? r.title : undefined });
+              const fullPath = isAbsolute(rawPath) ? rawPath : resolve(this.home, rawPath);
+              out.set(canonicalPath(fullPath), { path: fullPath, title: typeof r.title === 'string' ? r.title : undefined });
             }
           }
         } finally {
@@ -207,7 +230,7 @@ export class CodexAdapter {
     return out;
   }
 
-  private apply(t: Tracked, rec: Rec): void {
+  private apply(t: Tracked, rec: Rec, onQuotaCandidate?: (at: number, windows: RateLimitWindow[]) => void): void {
     const at = Date.parse(typeof rec.timestamp === 'string' ? rec.timestamp : '') || Date.now();
     const p: Rec = asRecord(rec.payload);
     const id = t.id;
@@ -216,7 +239,14 @@ export class CodexAdapter {
     // metadata it had; bookkeeping (token counts, turn context) just updates what we know.
     if (rec.type === 'event_msg' && p.type === 'token_count') {
       const windows = parseCodexRateLimits(p.rate_limits);
-      if (windows.length > 0) this.onQuota?.(windows);
+      if (windows.length > 0) {
+        if (onQuotaCandidate) {
+          onQuotaCandidate(at, windows);
+        } else if (at >= this.lastQuotaAt) {
+          this.lastQuotaAt = at;
+          this.onQuota?.(windows);
+        }
+      }
       return;
     }
     const missing = rec.type !== 'session_meta' && !this.store.has(id);

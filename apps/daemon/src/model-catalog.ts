@@ -38,9 +38,12 @@ const PROSE_LEAD_WORDS = new Set([
 const BLOCKED_METADATA_HOSTS = new Set([
   '169.254.169.254',
   'metadata.google.internal',
+  'metadata.azure.internal',
   'metadata.goog',
   '100.100.100.200',
   'fd00:ec2::254',
+  '0.0.0.0',
+  '::',
 ]);
 
 const validSlug = (value: unknown): value is string => typeof value === 'string' && SLUG_RE.test(value);
@@ -339,15 +342,42 @@ export interface OllamaDiscoveryResult {
   note?: string;
 }
 
+function decodeMappedIpv4(host: string): string | undefined {
+  const dotted = host.match(/^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/);
+  if (dotted) return dotted[1];
+  const hex = host.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+  if (!hex) return undefined;
+  const hi = Number.parseInt(hex[1], 16);
+  const lo = Number.parseInt(hex[2], 16);
+  return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+}
+
+function isLinkLocalIpv6(host: string): boolean {
+  const first = host.split(':', 1)[0];
+  if (!first || !/^[0-9a-f]{1,4}$/i.test(first)) return false;
+  const value = Number.parseInt(first, 16);
+  return (value & 0xffc0) === 0xfe80;
+}
+
+function isUnspecifiedIpv6(host: string): boolean {
+  if (host === '::') return true;
+  const parts = host.split(':');
+  return parts.length === 8 && parts.every((part) => /^0{1,4}$/.test(part));
+}
+
 function isBlockedMetadataHost(hostname: string): boolean {
-  const host = hostname.replace(/^\[|\]$/g, '').replace(/\.+$/, '').toLowerCase();
-  if (BLOCKED_METADATA_HOSTS.has(host) || host.endsWith('.metadata.google.internal')) return true;
-  if (/^169\.254\.\d{1,3}\.\d{1,3}$/.test(host)) return true;
-  if (/^::ffff:(?:a9fe:|169\.254\.)/i.test(host)) return true;
+  const stripped = hostname.replace(/^\[|\]$/g, '').replace(/%.*$/, '').replace(/\.+$/, '').toLowerCase();
+  const mapped = decodeMappedIpv4(stripped);
+  const candidates = mapped ? [stripped, mapped] : [stripped];
+  for (const host of candidates) {
+    if (BLOCKED_METADATA_HOSTS.has(host) || host.endsWith('.metadata.google.internal')) return true;
+    if (/^169\.254\.\d{1,3}\.\d{1,3}$/.test(host)) return true;
+    if (host.includes(':') && (isLinkLocalIpv6(host) || isUnspecifiedIpv6(host))) return true;
+  }
   return false;
 }
 
-function validateOllamaBaseUrl(raw?: string): { url?: string; note?: string } {
+export function validateOllamaBaseUrl(raw?: string): { url?: string; note?: string } {
   const candidate = (raw ?? '').trim() || DEFAULT_OLLAMA_BASE_URL;
   let parsed: URL;
   try {
@@ -366,6 +396,33 @@ function validateOllamaBaseUrl(raw?: string): { url?: string; note?: string } {
   }
   const pathname = parsed.pathname.replace(/\/+$/, '');
   return { url: `${parsed.origin}${pathname}/api/tags` };
+}
+
+export async function readBoundedText(response: Response, maxBytes: number): Promise<string | null> {
+  const body = response.body;
+  if (!body) {
+    const text = await response.text();
+    return Buffer.byteLength(text, 'utf8') > maxBytes ? null : text;
+  }
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        return null;
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks, total).toString('utf8');
 }
 
 function formatOllamaModelLabel(name: string, details?: Record<string, unknown>): string {
@@ -390,8 +447,8 @@ export async function ollamaModels(baseUrl?: string, timeoutMs = OLLAMA_TIMEOUT_
     if (Number.isFinite(contentLength) && contentLength > OLLAMA_MAX_BYTES) {
       return { models: [], note: 'Ответ Ollama превысил допустимый размер' };
     }
-    const rawText = await response.text();
-    if (rawText.length > OLLAMA_MAX_BYTES) {
+    const rawText = await readBoundedText(response, OLLAMA_MAX_BYTES);
+    if (rawText === null) {
       return { models: [], note: 'Ответ Ollama превысил допустимый размер' };
     }
     const body = record(JSON.parse(rawText));

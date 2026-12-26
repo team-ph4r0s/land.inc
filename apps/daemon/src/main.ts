@@ -5,7 +5,7 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer, type WebSocket } from 'ws';
-import { DAEMON_PORT, type ClientMessage, type Executor, type ProviderInfo, type ScanCandidate, type ServerMessage } from '@land/protocol';
+import { DAEMON_PORT, EXECUTOR_IDS, type ClientMessage, type Executor, type ProviderInfo, type ScanCandidate, type ServerMessage } from '@land/protocol';
 import { pickOverrides, scanAgents } from './scanner.ts';
 import { Store } from './store.ts';
 import { ClaudeAdapter } from './adapters/claude.ts';
@@ -22,18 +22,24 @@ import { AgentService } from './agents.ts';
 import { DoctorService, providerExecutors } from './doctor.ts';
 import { record } from './json-store.ts';
 import { ModelCatalogService } from './model-catalog.ts';
-import { attachmentPath, McpService } from './mcp.ts';
+import { attachmentPath, maskSecrets, McpService } from './mcp.ts';
 import { cleanupLegacyMcpArtifacts } from './mcp-runtime.ts';
 import { buildMcpLaunchConfig } from './executors/mcp-wire.ts';
 import { ProcessSupervisor } from './process-supervisor.ts';
 import { requestUrl, SessionToken } from './session-token.ts';
 import { LAND_HOME, SettingsService } from './settings.ts';
 import { QuotaService } from './quota.ts';
-import { isForbiddenPath, sanitizeWorkspacePath } from './workspace-path.ts';
+import { isForbiddenPath, isUncOrDevicePath, sanitizeWorkspacePath } from './workspace-path.ts';
 
 const DEFAULT_OFFICE_PORT = 5173;
 const API_CSP = "default-src 'none'; frame-ancestors 'none'";
-const APP_CSP = "default-src 'self'; connect-src 'self' ws://127.0.0.1:* ws://localhost:*; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; font-src 'self'; frame-ancestors 'none'; base-uri 'self'";
+const MAX_REQUEST_ID_LENGTH = 100;
+const MAX_TASK_ID_LENGTH = 128;
+const MAX_FOLDER_PATH_LENGTH = 4096;
+const MAX_HOOK_BODY_BYTES = 256 * 1024;
+const MAX_HOOK_CWD_LENGTH = 4096;
+const MAX_HOOK_MESSAGE_LENGTH = 512;
+const WIN_DRIVE_ROOT_RE = /^[A-Za-z]:\\$/;
 const WS_SUBPROTOCOL = 'land.v1';
 const WS_TOKEN_PREFIX = 'land-token.';
 const HEARTBEAT_INTERVAL_MS = 25_000;
@@ -97,9 +103,10 @@ const OWN_ORIGINS = new Set([
   `http://localhost:${port}`,
   `http://[::1]:${port}`,
 ]);
+const APP_CSP = `default-src 'self'; connect-src 'self' ws://127.0.0.1:${port} ws://localhost:${port}; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; font-src 'self'; object-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'self'`;
 const hasDist = (): boolean => existsSync(DIST_INDEX);
 process.on('unhandledRejection', (reason) => {
-  console.warn('[land] unhandledRejection:', reason instanceof Error ? reason.message : String(reason));
+  console.warn('[land] unhandledRejection:', maskSecrets(reason instanceof Error ? reason.message : String(reason)));
 });
 
 const store = new Store();
@@ -111,6 +118,10 @@ const dns = new DnsService(fake ? { backend: new FakeDnsBackend(), file: null } 
 if (fake) process.env.FAKE_DELAY_MS ??= '6000';
 const settings = new SettingsService(fake ? null : LAND_HOME);
 const getSettings = () => settings.get();
+const isShieldEnabled = (): boolean => {
+  const s = getSettings();
+  return Boolean(s.mcp.enabled['agentic-shield'] && s.security.shieldEnabled);
+};
 const quota = new QuotaService({
   file: fake ? null : join(LAND_HOME, 'usage.json'),
   settings: getSettings,
@@ -159,7 +170,7 @@ const board = new TaskBoard(store, {
       settings.update({ general: { completedTasksCount: next } });
       void settingsMessageAsync(false).then(broadcast).catch(() => {});
     } catch (error) {
-      console.warn(`[land] Не удалось обновить счётчик выполненных задач: ${(error as Error).message}`);
+      console.warn(`[land] Не удалось обновить счётчик выполненных задач: ${maskSecrets((error as Error).message)}`);
     }
   },
   onStreamStatus: (taskId, status) => broadcast({ type: 'task:stream:status', taskId, status }),
@@ -173,7 +184,7 @@ const board = new TaskBoard(store, {
 });
 const team = createTeamCoordinator(
   board,
-  (message) => broadcast({ type: 'error', message }),
+  (message) => broadcast({ type: 'error', message: maskSecrets(message) }),
   (task, recipient) => {
     if (task.agentId) store.log(task.agentId, { at: Date.now(), kind: 'system', text: `Передаёт ответ коллеге ${recipient}` });
   },
@@ -195,7 +206,9 @@ const runner = createTeamRunner(board, {
     if (step.taskId) {
       const index = run.steps.findIndex((s) => s.taskId === step.taskId) + 1;
       try {
-        settings.setMeta({ id: step.taskId, title: `Команда · шаг ${index} «${step.title}»: ${run.prompt.replace(/\s+/g, ' ').slice(0, 80)}`.slice(0, 200) });
+        const rawTitle = `Команда · шаг ${index} «${step.title}»: ${run.prompt.replace(/\s+/g, ' ').slice(0, 80)}`.slice(0, 200);
+        const title = isShieldEnabled() ? maskSecrets(rawTitle).slice(0, 200) : rawTitle;
+        settings.setMeta({ id: step.taskId, title });
         broadcast({ type: 'conversations.meta', meta: settings.meta() });
       } catch { /* a title is cosmetic */ }
     }
@@ -228,6 +241,21 @@ function allowedHost(host: string | undefined): boolean {
  * open in the browser could still reach it, so browser requests must come from
  * a local origin (the office client). Hooks and curl send no Origin header.
  */
+function parseAllowedExtraOrigin(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === '*') return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+  if (parsed.username || parsed.password) return null;
+  if (trimmed.toLowerCase() !== parsed.origin) return null;
+  return parsed.origin;
+}
+
 function allowedOrigin(origin: string | undefined): boolean {
   if (!origin) return true;
   const allowed = new Set<string>([
@@ -239,11 +267,19 @@ function allowedOrigin(origin: string | undefined): boolean {
   const extra = process.env.LAND_ALLOWED_ORIGINS;
   if (extra) {
     for (const entry of extra.split(',')) {
-      const trimmed = entry.trim();
-      if (trimmed) allowed.add(trimmed);
+      const parsed = parseAllowedExtraOrigin(entry);
+      if (parsed) allowed.add(parsed);
     }
   }
   return allowed.has(origin);
+}
+
+function isTokenRequestAllowed(req: IncomingMessage): boolean {
+  const origin = req.headers.origin;
+  const secFetchSite = typeof req.headers['sec-fetch-site'] === 'string' ? req.headers['sec-fetch-site'] : undefined;
+  return secFetchSite !== 'cross-site'
+    && req.headers['x-land-client'] === '1'
+    && (Boolean(origin) || secFetchSite === 'same-origin');
 }
 
 function extractRequestToken(req: IncomingMessage, url: URL): string | null {
@@ -441,7 +477,9 @@ const server = createServer((req, res) => {
       res.setHeader('Access-Control-Allow-Origin', req.headers.origin);
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
       res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Land-Client, Authorization');
-      res.setHeader('Access-Control-Allow-Private-Network', 'true');
+      if (req.headers['access-control-request-private-network'] === 'true') {
+        res.setHeader('Access-Control-Allow-Private-Network', 'true');
+      }
       res.setHeader('Vary', 'Origin');
     }
     res.writeHead(204).end();
@@ -453,18 +491,11 @@ const server = createServer((req, res) => {
     res.setHeader('Access-Control-Allow-Origin', req.headers.origin);
     res.setHeader('Vary', 'Origin');
   }
-  if (req.method === 'POST' && url.pathname === '/api/token') {
-    const origin = req.headers.origin;
-    const secFetchSite = typeof req.headers['sec-fetch-site'] === 'string' ? req.headers['sec-fetch-site'] : undefined;
-    if (secFetchSite === 'cross-site' || req.headers['x-land-client'] !== '1' || (!origin && secFetchSite !== 'same-origin')) {
+  if ((req.method === 'POST' && url.pathname === '/api/token') || (req.method === 'GET' && url.pathname === '/token')) {
+    if (!isTokenRequestAllowed(req)) {
       res.writeHead(403).end();
       return;
     }
-    res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' }).end(JSON.stringify({ token: session.current() }));
-    return;
-  }
-  if (req.method === 'GET' && url.pathname === '/token') {
-    if (!req.headers.origin) { res.writeHead(403).end(); return; }
     res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' }).end(JSON.stringify({ token: session.current() }));
     return;
   }
@@ -474,24 +505,27 @@ const server = createServer((req, res) => {
       res.writeHead(204).end();
       return;
     }
-    let body = '';
-    req.setEncoding('utf8');
+    let bodyBytes = 0;
+    const chunks: Buffer[] = [];
     req.on('error', () => {
       if (!res.destroyed) res.destroy();
     });
-    req.on('data', (chunk: string) => {
+    req.on('data', (chunk: Buffer | string) => {
       if (res.headersSent || res.writableEnded) return;
-      body += chunk;
-      if (body.length > 256 * 1024) {
+      const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk;
+      bodyBytes += Buffer.byteLength(buf);
+      if (bodyBytes > MAX_HOOK_BODY_BYTES) {
         if (res.headersSent || res.writableEnded) return;
         res.writeHead(413).end();
         req.destroy();
+        return;
       }
+      chunks.push(buf);
     });
     req.on('end', () => {
       if (res.headersSent || res.writableEnded) return;
       try {
-        onClaudeHook(JSON.parse(body));
+        onClaudeHook(JSON.parse(Buffer.concat(chunks).toString('utf8')));
       } catch {
         // Hooks must never fail the agent; ignore bad payloads.
       }
@@ -555,13 +589,18 @@ function onClaudeHook(input: unknown): void {
   if (!store.has(id)) {
     if (hookSessions.size >= MAX_HOOK_SESSIONS) return;
     hookSessions.add(id);
-    const cwd = typeof h.cwd === 'string' ? h.cwd : '';
+    const rawCwd = typeof h.cwd === 'string' ? h.cwd.slice(0, MAX_HOOK_CWD_LENGTH) : '';
+    const cwd = rawCwd ? maskSecrets(rawCwd) : '';
     store.update(id, { source: 'claude', cwd, project: cwd ? basename(cwd) : '' }, now);
   }
   switch (event) {
-    case 'Notification':
-      store.waiting(id, typeof h.message === 'string' ? h.message : 'Ждёт вас', now);
+    case 'Notification': {
+      const message = typeof h.message === 'string' && h.message.trim()
+        ? maskSecrets(h.message.slice(0, MAX_HOOK_MESSAGE_LENGTH))
+        : 'Ждёт вас';
+      store.waiting(id, message, now);
       break;
+    }
     case 'UserPromptSubmit':
       store.newTurn(id, 'Читает задачу', now);
       break;
@@ -587,7 +626,7 @@ function handleServerError(error: NodeJS.ErrnoException): void {
   if (error.code === 'EADDRINUSE') {
     console.error(`[land] Порт ${port} уже занят. Закройте другой экземпляр land-daemon или задайте LAND_PORT.`);
   } else {
-    console.error(`[land] Ошибка HTTP-сервера: ${error.message}`);
+    console.error(`[land] Ошибка HTTP-сервера: ${maskSecrets(error.message)}`);
   }
   process.exit(1);
 }
@@ -622,7 +661,7 @@ const heartbeatTimer = setInterval(() => {
 }, HEARTBEAT_INTERVAL_MS).unref();
 wss.on('close', () => clearInterval(heartbeatTimer));
 wss.on('error', (error: NodeJS.ErrnoException) => {
-  console.error(`[land] Ошибка WebSocket-сервера: ${error.message}`);
+  console.error(`[land] Ошибка WebSocket-сервера: ${maskSecrets(error.message)}`);
 });
 
 const send = (ws: WebSocket, msg: ServerMessage): void => {
@@ -647,7 +686,7 @@ const broadcast = (msg: ServerMessage): void => {
 };
 const reportCreatedTask = (ws: WebSocket, task: ReturnType<TaskBoard['create']>, requestId?: string): void => {
   if (task.status === 'failed') {
-    if (requestId) send(ws, { type: 'task.rejected', requestId, message: task.result ?? 'Не удалось запустить задачу' });
+    if (requestId) send(ws, { type: 'task.rejected', requestId, message: maskSecrets(task.result ?? 'Не удалось запустить задачу') });
   } else {
     broadcast({ type: 'task', task: toDisplayTask({ ...task }) });
     if (requestId) send(ws, { type: 'task.accepted', requestId });
@@ -672,7 +711,7 @@ async function loadProviders(refresh = false): Promise<ProviderInfo[]> {
     }
     return list;
   } catch (error) {
-    console.warn(`[land] Не удалось обновить список провайдеров: ${(error as Error).message}`);
+    console.warn(`[land] Не удалось обновить список провайдеров: ${maskSecrets((error as Error).message)}`);
     return doctor.providers(false);
   }
 }
@@ -749,20 +788,27 @@ wss.on('connection', (ws) => {
     } catch {
       return send(ws, { type: 'error', message: 'Некорректное сообщение' });
     }
-    const reqId = 'requestId' in msg && typeof msg.requestId === 'string' ? msg.requestId : undefined;
+    const reqId = 'requestId' in msg && typeof msg.requestId === 'string' && msg.requestId.length <= MAX_REQUEST_ID_LENGTH
+      ? msg.requestId
+      : undefined;
     const ack = (message?: string) => { if (reqId) send(ws, { type: 'ack', requestId: reqId, ok: true, message }); };
     try {
       if (msg.type === 'ping') {
         send(ws, { type: 'pong', ts: typeof msg.ts === 'number' && Number.isFinite(msg.ts) ? msg.ts : Date.now() });
         return;
       }
-      if (updates.busy && ['task.create', 'task.reply', 'team.create', 'team.start', 'team.resume'].includes(msg.type)) throw new Error('Офис обновляется. Дождитесь завершения');
+      if (updates.busy && ['task.create', 'task.reply', 'team.create', 'team.start', 'team.resume', 'team.approve'].includes(msg.type)) throw new Error('Офис обновляется. Дождитесь завершения');
       if (msg.type === 'models.rescan') await refreshModels();
       else if (msg.type === 'agents.save' || msg.type === 'agents.import' || msg.type === 'agents.duplicate' || msg.type === 'agents.delete') {
         if (msg.type === 'agents.save') agents.save(msg.agent);
         else if (msg.type === 'agents.import') agents.importProfile(msg.agent);
-        else if (msg.type === 'agents.duplicate') agents.duplicate(msg.id);
-        else agents.delete(msg.id);
+        else if (msg.type === 'agents.duplicate') {
+          if (typeof msg.id !== 'string' || !msg.id.trim()) throw new Error('Некорректный идентификатор агента');
+          agents.duplicate(msg.id);
+        } else {
+          if (typeof msg.id !== 'string' || !msg.id.trim()) throw new Error('Некорректный идентификатор агента');
+          agents.delete(msg.id);
+        }
         broadcast({ type: 'agents', agents: agents.list() });
         ack();
       } else if (msg.type === 'onboarding.complete') {
@@ -790,7 +836,10 @@ wss.on('connection', (ws) => {
         broadcast(await settingsMessageAsync(false));
         ack();
       } else if (msg.type === 'conversation.meta') {
-        settings.setMeta(msg.meta);
+        const meta = record(msg.meta) && typeof msg.meta.title === 'string' && isShieldEnabled()
+          ? { ...msg.meta, title: maskSecrets(msg.meta.title) }
+          : msg.meta;
+        settings.setMeta(meta);
         broadcast({ type: 'conversations.meta', meta: settings.meta() });
       } else if (msg.type === 'doctor.run' || msg.type === 'doctor.fix') {
         if (msg.type === 'doctor.fix') {
@@ -848,17 +897,26 @@ wss.on('connection', (ws) => {
             const state = msg.type === 'dns.read' ? await dns.state() : await dns.change(msg.adapterId, msg.revision, msg.type === 'dns.apply' ? msg.settings : undefined);
             send(ws, { type: 'dns.result', requestId: msg.requestId, state, message: msg.type === 'dns.apply' ? 'DNS применены и проверены' : msg.type === 'dns.restore' ? 'Прежние настройки DNS восстановлены' : undefined });
           }
-        } catch (e) { send(ws, { type: 'dns.result', requestId: msg.requestId, error: (e as Error).message }); }
+        } catch (e) { send(ws, { type: 'dns.result', requestId: msg.requestId, error: maskSecrets((e as Error).message) }); }
       } else if (msg.type === 'board.refresh') {
         send(ws, boardMessage(true));
       } else if (msg.type === 'folders.list') {
+        if (typeof msg.requestId !== 'string' || !msg.requestId || msg.requestId.length > MAX_REQUEST_ID_LENGTH) {
+          throw new Error('Некорректный идентификатор запроса');
+        }
         try {
+          if (msg.path !== undefined && (typeof msg.path !== 'string' || msg.path.includes('\0') || msg.path.length > MAX_FOLDER_PATH_LENGTH || isUncOrDevicePath(msg.path))) {
+            throw new Error('Укажите полный путь');
+          }
           if (fake) {
             const result = listSyntheticFolders(msg.path);
             send(ws, { type: 'folders', requestId: msg.requestId, ...result });
           } else {
-            if (msg.path !== undefined && (typeof msg.path !== 'string' || !isAbsolute(msg.path))) throw new Error('Укажите полный путь');
+            if (msg.path !== undefined && !isAbsolute(msg.path)) throw new Error('Укажите полный путь');
             const path = resolve(msg.path ?? homedir());
+            if (isUncOrDevicePath(path)) throw new Error('Доступ к папке запрещён');
+            const isWinDriveRoot = process.platform === 'win32' && WIN_DRIVE_ROOT_RE.test(path);
+            if (!isWinDriveRoot && isForbiddenPath(path)) throw new Error('Доступ к папке запрещён');
             const folders = readdirSync(path, { withFileTypes: true }).filter((entry) => {
               const fullPath = join(path, entry.name);
               if (entry.isDirectory()) return !isForbiddenPath(fullPath);
@@ -880,7 +938,7 @@ wss.on('connection', (ws) => {
         reportCreatedTask(
           ws,
           board.create(taskInput, undefined, preconverted.size ? { preconvertedAttachments: preconverted } : undefined),
-          msg.requestId,
+          reqId,
         );
       } else if (msg.type === 'team.create') {
         if (!record(msg.task)) throw new Error('Некорректная задача');
@@ -888,19 +946,34 @@ wss.on('connection', (ws) => {
           ? { ...msg.task, cwd: mapDemoCwdIfSynthetic(msg.task.cwd) }
           : msg.task;
         team.startTeam(taskInput, msg.colleague, msg.planner);
-        if (msg.requestId) send(ws, { type: 'task.accepted', requestId: msg.requestId });
+        if (reqId) send(ws, { type: 'task.accepted', requestId: reqId });
         broadcast(boardMessage());
       } else if (msg.type === 'task.reply') {
-        reportCreatedTask(ws, board.reply(msg.taskId, { prompt: msg.prompt, access: msg.access, model: msg.model, effort: msg.effort }), msg.requestId);
+        if (typeof msg.taskId !== 'string' || !msg.taskId.trim()) throw new Error('Некорректный идентификатор задачи');
+        if (typeof msg.prompt !== 'string') throw new Error('Некорректный текст сообщения');
+        reportCreatedTask(ws, board.reply(msg.taskId, { prompt: msg.prompt, access: msg.access, model: msg.model, effort: msg.effort }), reqId);
       } else if (msg.type === 'artifact.save') {
         if (!reqId || typeof msg.path !== 'string' || !msg.path.trim() || msg.path.length > 400) throw new Error('Некорректный путь артефакта');
+        if (typeof msg.taskId !== 'string' || !msg.taskId.trim() || msg.taskId.length > MAX_TASK_ID_LENGTH) throw new Error('Некорректный идентификатор задачи');
+        if (msg.format !== undefined && msg.format !== 'md' && msg.format !== 'txt') throw new Error('Некорректный формат артефакта');
         const task = board.get(msg.taskId);
         if (!task) throw new Error('Задача не найдена');
         const path = sanitizeWorkspacePath(resolve(task.cwd, msg.path), task.cwd);
+        const relBefore = relative(task.cwd, path);
+        if (!relBefore || relBefore === '.' || relBefore.split(sep).some((seg) => seg.toLowerCase() === '.git')) {
+          throw new Error('Некорректный путь артефакта');
+        }
         const text = board.fullResult(task.id) ?? task.result ?? '';
         await mkdir(dirname(path), { recursive: true });
-        await writeFile(path, msg.format === 'txt' ? text.replace(/```[a-z]*\n?/gi, '') : text, 'utf8');
-        const displayPath = fake ? toDisplayDemoCwd(path) : path;
+        const realRoot = realpathSync(task.cwd);
+        const realParent = realpathSync(dirname(path));
+        const verifiedPath = sanitizeWorkspacePath(join(realParent, basename(path)), realRoot);
+        const relAfter = relative(realRoot, verifiedPath);
+        if (!relAfter || relAfter === '.' || relAfter.split(sep).some((seg) => seg.toLowerCase() === '.git')) {
+          throw new Error('Некорректный путь артефакта');
+        }
+        await writeFile(verifiedPath, msg.format === 'txt' ? text.replace(/```[a-z]*\n?/gi, '') : text, 'utf8');
+        const displayPath = fake ? toDisplayDemoCwd(verifiedPath) : verifiedPath;
         send(ws, { type: 'artifact:saved', requestId: reqId, path: displayPath });
         ack(`Сохранено: ${displayPath}`);
       } else if (msg.type === 'team.start') {
@@ -909,38 +982,46 @@ wss.on('connection', (ws) => {
           ? { ...msg.run, cwd: mapDemoCwdIfSynthetic(msg.run.cwd) }
           : msg.run;
         runner.start(runInput);
-        if (msg.requestId) send(ws, { type: 'task.accepted', requestId: msg.requestId });
+        if (reqId) send(ws, { type: 'task.accepted', requestId: reqId });
         broadcast(boardMessage());
       } else if (msg.type === 'team.resume') {
         runner.resume(msg.id, msg.fromStep, msg.override);
         ack();
         broadcast(boardMessage());
       } else if (msg.type === 'team.approve') {
+        if (typeof msg.id !== 'string' || !msg.id.trim()) throw new Error('Некорректный идентификатор запуска');
+        if (msg.note !== undefined && typeof msg.note !== 'string') throw new Error('Некорректное примечание');
         runner.approve(msg.id, msg.note);
         ack('Запуск одобрен');
         broadcast(boardMessage());
       } else if (msg.type === 'quotas.refresh') {
         send(ws, { type: 'quotas', quotas: quota.snapshots() });
       } else if (msg.type === 'quotas.reset') {
+        if (msg.executor !== undefined && (typeof msg.executor !== 'string' || !EXECUTOR_IDS.includes(msg.executor))) {
+          throw new Error('Некорректный провайдер');
+        }
         quota.reset(msg.executor);
         ack('Локальные счётчики использования сброшены');
       } else if (msg.type === 'team.stop') runner.stop(msg.id);
       else if (msg.type === 'preset.save' || msg.type === 'preset.delete') {
-        if (msg.type === 'preset.save') runner.savePreset(msg.preset);
-        else runner.deletePreset(msg.id);
+        if (msg.type === 'preset.save') {
+          if (!record(msg.preset)) throw new Error('Некорректный пресет');
+          runner.savePreset(msg.preset);
+        } else runner.deletePreset(msg.id);
         broadcast(teamsMessage());
         ack();
       } else if (msg.type === 'task.cancel') board.cancel(msg.id);
       else if (msg.type === 'team.cancel') team.cancelTeam(msg.id);
     } catch (e) {
-      if (msg.type === 'backup.export' && reqId) send(ws, { type: 'backup', requestId: reqId, error: (e as Error).message });
-      else if (msg.type === 'task.result.get' && reqId) send(ws, { type: 'task:result', requestId: reqId, taskId: String(msg.taskId ?? ''), error: (e as Error).message });
+      const errMsg = maskSecrets(e instanceof Error ? e.message : String(e));
+      if (msg.type === 'backup.export' && reqId) send(ws, { type: 'backup', requestId: reqId, error: errMsg });
+      else if (msg.type === 'task.result.get' && reqId) send(ws, { type: 'task:result', requestId: reqId, taskId: String(msg.taskId ?? ''), error: errMsg });
       else if (reqId && ['agents.save', 'agents.import', 'agents.duplicate', 'agents.delete', 'onboarding.complete', 'settings.update', 'mcp.install', 'backup.import', 'token.rotate', 'cache.clear', 'team.resume', 'team.approve', 'quotas.reset', 'preset.save', 'preset.delete', 'artifact.save'].includes(msg.type))
-        send(ws, { type: 'ack', requestId: reqId, ok: false, message: (e as Error).message });
-      else if (msg.type === 'updates.install') updates.set({ phase: 'failed', message: (e as Error).message });
-      else if ((msg.type === 'task.create' || msg.type === 'team.create' || msg.type === 'task.reply' || msg.type === 'team.start') && msg.requestId)
-        send(ws, { type: 'task.rejected', requestId: msg.requestId, message: (e as Error).message });
-      else send(ws, { type: 'error', message: (e as Error).message });
+        send(ws, { type: 'ack', requestId: reqId, ok: false, message: errMsg });
+      else if (msg.type === 'updates.install') updates.set({ phase: 'failed', message: errMsg });
+      else if ((msg.type === 'task.create' || msg.type === 'team.create' || msg.type === 'task.reply' || msg.type === 'team.start') && reqId)
+        send(ws, { type: 'task.rejected', requestId: reqId, message: errMsg });
+      else send(ws, { type: 'error', message: errMsg });
     }
   });
   ws.on('close', () => clients.delete(ws));
@@ -958,7 +1039,8 @@ if (fake)
   board.on('task', (task) => {
     if (!task.agentId) return;
     const at = Date.now();
-    const title = task.prompt.split('\n')[0].slice(0, 48);
+    const rawTitle = task.prompt.split('\n')[0].slice(0, 48);
+    const title = isShieldEnabled() ? maskSecrets(rawTitle).slice(0, 48) : rawTitle;
     const displayCwd = toDisplayDemoCwd(task.cwd);
     store.update(task.agentId, { source: task.executor, title, cwd: displayCwd, project: basename(displayCwd), model: task.model, effort: task.effort, taskId: task.id }, at);
     if (task.status === 'running') store.tool(task.agentId, 'Fake', task.access === 'write' ? 'write' : 'read', 'Работает над задачей', at);
@@ -967,13 +1049,13 @@ if (fake)
 
 server.listen(port, '127.0.0.1', () => {
   console.log(`[land] демон запущен: ws://127.0.0.1:${port}`);
-  void refreshModels().catch((e) => console.warn('[land]', e instanceof Error ? e.message : String(e)));
+  void refreshModels().catch((e) => console.warn('[land]', maskSecrets(e instanceof Error ? e.message : String(e))));
   void cleanupLegacyMcpArtifacts().then((removed) => {
     if (removed.length > 0) console.log(`[land] Удалено устаревших артефактов MCP: ${removed.length}`);
   }).catch((error: unknown) => {
-    console.warn(`[land] Не удалось очистить устаревшие артефакты MCP: ${(error as Error).message}`);
+    console.warn(`[land] Не удалось очистить устаревшие артефакты MCP: ${maskSecrets((error as Error).message)}`);
   });
-  void mcp.detect().then(() => { if (!fake) return mcp.installBundled(); }).catch((e) => console.warn('[land]', e instanceof Error ? e.message : String(e)));
+  void mcp.detect().then(() => { if (!fake) return mcp.installBundled(); }).catch((e) => console.warn('[land]', maskSecrets(e instanceof Error ? e.message : String(e))));
 });
-setTimeout(() => void updates.check().catch((e) => console.warn('[land]', e instanceof Error ? e.message : String(e))), 10_000).unref();
-setInterval(() => void updates.check().catch((e) => console.warn('[land]', e instanceof Error ? e.message : String(e))), 4 * 60 * 60_000).unref();
+setTimeout(() => void updates.check().catch((e) => console.warn('[land]', maskSecrets(e instanceof Error ? e.message : String(e)))), 10_000).unref();
+setInterval(() => void updates.check().catch((e) => console.warn('[land]', maskSecrets(e instanceof Error ? e.message : String(e)))), 4 * 60 * 60_000).unref();

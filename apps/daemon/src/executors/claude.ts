@@ -23,6 +23,22 @@ const EMAIL_PATTERN = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/;
 const ENV_AUTH_RESULT: AuthCheckResult = { state: 'authenticated', authMode: 'api-key', detail: 'Авторизация через переменную окружения' };
 const CLAUDE_EVENT_TYPES = new Set(['system', 'stream_event', 'assistant', 'user', 'result', 'error', 'rate_limit_event']);
 const ALLOWED_CLAUDE_FLAGS = new Set(ALLOWED_CLI_FLAGS.claude);
+const ENV_KEY_INVALID_PATTERN = /[\x00-\x1f\x7f=]/;
+const BLOCKED_EXTRA_ENV_KEYS = new Set([
+  'CLAUDECODE',
+  'CLAUDE_CODE_ENTRYPOINT',
+  'PATH',
+  'PATHEXT',
+  'COMSPEC',
+  'SHELL',
+  'NODE_OPTIONS',
+  'LD_PRELOAD',
+  'LD_LIBRARY_PATH',
+  'DYLD_INSERT_LIBRARIES',
+  'DYLD_LIBRARY_PATH',
+  'ANTHROPIC_API_KEY',
+  'ANTHROPIC_AUTH_TOKEN',
+]);
 
 export interface ClaudeOptions {
   /** Override the CLI, e.g. a fake one in tests. */
@@ -124,6 +140,12 @@ export class ClaudeExecutor implements Executor {
     captureLimit = 200_000,
     extras?: PrepareExtras,
   ): PreparedRun {
+    if (!task.model || task.model.startsWith('-') || task.model.includes('\0')) {
+      throw new Error('Некорректный ID модели Claude');
+    }
+    if (resume !== undefined && (!resume || resume.startsWith('-') || resume.includes('\0'))) {
+      throw new Error('Некорректный идентификатор сессии Claude');
+    }
     // Keep a known session id up front so the office links the task to its worker immediately;
     // streamJsonOutput also reports the confirmed session_id from `system` / `result` events.
     const session = resume ?? randomUUID();
@@ -217,9 +239,9 @@ function childEnv(extra?: Record<string, string>): Record<string, string> {
   }
   if (extra) {
     for (const [key, value] of Object.entries(extra)) {
-      if (typeof value !== 'string') continue;
-      const upper = key.toUpperCase();
-      if (upper === 'CLAUDECODE' || upper === 'CLAUDE_CODE_ENTRYPOINT') continue;
+      if (typeof value !== 'string' || value.includes('\0')) continue;
+      if (!key || ENV_KEY_INVALID_PATTERN.test(key)) continue;
+      if (BLOCKED_EXTRA_ENV_KEYS.has(key.toUpperCase())) continue;
       result[key] = value;
     }
   }

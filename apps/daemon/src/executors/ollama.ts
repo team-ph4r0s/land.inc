@@ -25,8 +25,11 @@ const BLOCKED_METADATA_HOSTS = new Set([
   '169.254.169.254',
   '100.100.100.200',
   'metadata.google.internal',
+  'metadata.goog',
   'metadata.azure.internal',
   'fd00:ec2::254',
+  '0.0.0.0',
+  '::',
 ]);
 
 export interface OllamaOptions {
@@ -47,27 +50,23 @@ function normalizeHost(rawHostname: string): string {
   return rawHostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
 }
 
-function decodeMappedIpv4(host: string): string | undefined {
-  const dotted = host.match(/^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/);
-  if (dotted) return dotted[1];
-  const hex = host.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
-  if (!hex) return undefined;
-  const hi = Number.parseInt(hex[1], 16);
-  const lo = Number.parseInt(hex[2], 16);
-  return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
-}
-
 function isBlockedMetadataHost(host: string): boolean {
-  if (BLOCKED_METADATA_HOSTS.has(host)) return true;
-  const candidate = decodeMappedIpv4(host) ?? host;
-  if (BLOCKED_METADATA_HOSTS.has(candidate)) return true;
-  return /^169\.254\.\d{1,3}\.\d{1,3}$/.test(candidate);
+  if (host.includes('%')) return true;
+  if (BLOCKED_METADATA_HOSTS.has(host) || host.endsWith('.metadata.google.internal')) return true;
+  if (/^169\.254\.\d{1,3}\.\d{1,3}$/.test(host)) return true;
+  // Block IPv6 link-local (fe80::/10) and all IPv4-mapped IPv6 forms (e.g. ::ffff:169.254.169.254 / ::ffff:a9fe:a9fe).
+  if (/^fe[89ab][0-9a-f]:/i.test(host)) return true;
+  if (/^::ffff:/i.test(host) || /^0*:0*:0*:0*:0*:ffff:/i.test(host)) return true;
+  return false;
 }
 
 /** Validates and normalizes an Ollama HTTP base URL, blocking unsafe schemes, credentials, and metadata endpoints. */
 export function validateOllamaUrl(raw?: string): string {
   const trimmed = raw?.trim();
   const candidate = trimmed || DEFAULT_OLLAMA_BASE_URL;
+  if (/[\s\r\n]/.test(candidate)) {
+    throw new Error('Некорректный адрес сервера Ollama');
+  }
   let parsed: URL;
   try {
     parsed = new URL(candidate);
@@ -130,7 +129,7 @@ function parseTagsPayload(raw: string): ModelOption[] {
   return models;
 }
 
-async function readBoundedText(response: Response, maxBytes: number): Promise<string> {
+export async function readBoundedText(response: Response, maxBytes: number): Promise<string> {
   if (!response.body) return '';
   const reader = response.body.getReader();
   const decoder = new TextDecoder('utf-8', { fatal: false });
@@ -377,7 +376,7 @@ export class OllamaExecutor implements Executor {
     captureLimit = DEFAULT_CAPTURE_LIMIT,
   ): PreparedRun {
     const baseUrl = this.resolveBaseUrl();
-    if (!task.model || task.model.length > 200 || task.model.includes('\0')) {
+    if (!task.model || task.model.length > 200 || task.model.startsWith('-') || task.model.includes('\0')) {
       throw new Error('Некорректный ID модели Ollama');
     }
 

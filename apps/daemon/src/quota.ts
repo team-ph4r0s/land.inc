@@ -17,11 +17,15 @@ import {
   type TaskUsage,
 } from '@land/protocol';
 import { readJson, record, writeJson } from './json-store.ts';
+import { maskSecrets } from './mcp.ts';
 import { isRateLimitText, resolveEffectiveOrchestration } from './orchestration-policy.ts';
 
 const HOUR_MS = 60 * 60_000;
 const DAY_MS = 24 * HOUR_MS;
+const MAX_RETRY_AFTER_MS = 24 * 60 * 60_000;
 const MAX_LEDGER_ENTRIES = 2_000;
+const MAX_MODEL_WINDOWS = 200;
+const MAX_OBSERVED_KEYS = 500;
 const NEAR_LIMIT_PERCENT = 80;
 const MAX_ERROR_CHARS = 200;
 
@@ -72,6 +76,8 @@ export interface RecordRunInput {
 }
 
 const VALID_EXECUTORS = new Set<string>(EXECUTOR_IDS);
+const VALID_LIMIT_SOURCES = new Set<LimitSource>(['cli-live', 'local-session', 'unlimited', 'unavailable']);
+const VALID_WINDOW_UNITS = new Set<NonNullable<RateLimitWindow['unit']>>(['requests', 'tokens', 'credits', 'percent']);
 
 function safeNum(value: unknown): number {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : 0;
@@ -83,20 +89,39 @@ function safePercent(value: unknown): number | undefined {
 }
 
 function sanitizeError(raw?: string): string | undefined {
-  if (!raw) return undefined;
-  const trimmed = raw.replace(/[\r\n\t]+/g, ' ').trim();
+  if (typeof raw !== 'string' || !raw) return undefined;
+  const trimmed = maskSecrets(raw).replace(/[\r\n\t]+/g, ' ').trim();
   return trimmed ? trimmed.slice(0, MAX_ERROR_CHARS) : undefined;
+}
+
+function sanitizeEntry(item: unknown): UsageLedgerEntry | undefined {
+  const e = record(item);
+  if (!e || typeof e.at !== 'number' || !Number.isFinite(e.at)) return undefined;
+  if (typeof e.executor !== 'string' || !VALID_EXECUTORS.has(e.executor)) return undefined;
+  if (typeof e.model !== 'string') return undefined;
+  const model = e.model.trim() || 'default';
+  const ok = typeof e.ok === 'boolean' ? e.ok : true;
+  const error = !ok && typeof e.error === 'string' ? sanitizeError(e.error) : undefined;
+  return {
+    at: e.at,
+    executor: e.executor as Executor,
+    model,
+    ok,
+    inputTokens: safeNum(e.inputTokens),
+    outputTokens: safeNum(e.outputTokens),
+    cachedTokens: safeNum(e.cachedTokens),
+    costUsd: safeNum(e.costUsd),
+    ...(e.rateLimited === true ? { rateLimited: true } : {}),
+    ...(error ? { error } : {}),
+  };
 }
 
 function validUsageFile(value: unknown): value is PersistedUsageFile {
   const data = record(value);
   if (!data || data.version !== 1 || !Array.isArray(data.entries)) return false;
-  return data.entries.every((item) => {
-    const e = record(item);
-    return !!e && typeof e.at === 'number' && Number.isFinite(e.at) &&
-      typeof e.executor === 'string' && VALID_EXECUTORS.has(e.executor) &&
-      typeof e.model === 'string';
-  });
+  if (data.windows !== undefined && !record(data.windows)) return false;
+  if (data.cooldowns !== undefined && !record(data.cooldowns)) return false;
+  return true;
 }
 
 function cloneWindow(w: RateLimitWindow): RateLimitWindow {
@@ -104,21 +129,37 @@ function cloneWindow(w: RateLimitWindow): RateLimitWindow {
 }
 
 function sanitizeWindow(raw: RateLimitWindow): RateLimitWindow {
+  const used = typeof raw.used === 'number' && Number.isFinite(raw.used) ? Math.max(0, raw.used) : undefined;
+  const limit = typeof raw.limit === 'number' && Number.isFinite(raw.limit) ? Math.max(0, raw.limit) : undefined;
   const pct = raw.usedPercent !== undefined
     ? safePercent(raw.usedPercent)
-    : (raw.used !== undefined && raw.limit !== undefined && raw.limit > 0
-      ? safePercent((raw.used / raw.limit) * 100)
+    : (used !== undefined && limit !== undefined && limit > 0
+      ? safePercent((used / limit) * 100)
       : undefined);
+  const unit = typeof raw.unit === 'string' && VALID_WINDOW_UNITS.has(raw.unit as NonNullable<RateLimitWindow['unit']>)
+    ? raw.unit as NonNullable<RateLimitWindow['unit']>
+    : undefined;
+  const source: LimitSource = typeof raw.source === 'string' && VALID_LIMIT_SOURCES.has(raw.source as LimitSource)
+    ? raw.source as LimitSource
+    : 'cli-live';
+  const resetsAt = typeof raw.resetsAt === 'number' && Number.isFinite(raw.resetsAt) ? raw.resetsAt : undefined;
   return {
     id: String(raw.id || 'window').slice(0, 64),
     label: String(raw.label || 'Лимит').slice(0, 80),
     ...(pct !== undefined ? { usedPercent: pct } : {}),
-    ...(raw.used !== undefined && Number.isFinite(raw.used) ? { used: Math.max(0, raw.used) } : {}),
-    ...(raw.limit !== undefined && Number.isFinite(raw.limit) ? { limit: Math.max(0, raw.limit) } : {}),
-    ...(raw.unit ? { unit: raw.unit } : {}),
-    ...(raw.resetsAt !== undefined && Number.isFinite(raw.resetsAt) ? { resetsAt: raw.resetsAt } : {}),
-    source: raw.source,
+    ...(used !== undefined ? { used } : {}),
+    ...(limit !== undefined ? { limit } : {}),
+    ...(unit ? { unit } : {}),
+    ...(resetsAt !== undefined ? { resetsAt } : {}),
+    source,
   };
+}
+
+function sanitizeWindowMaybe(raw: unknown): RateLimitWindow | undefined {
+  const rec = record(raw);
+  if (!rec) return undefined;
+  if (rec.id !== undefined && typeof rec.id !== 'string' && typeof rec.id !== 'number') return undefined;
+  return sanitizeWindow(rec as unknown as RateLimitWindow);
 }
 
 /** Passive, ToS-compliant quota and usage tracker backed strictly by official CLI telemetry and local counters. */
@@ -131,6 +172,7 @@ export class QuotaService {
   private entries: UsageLedgerEntry[] = [];
   private cliWindows = new Map<Executor, RateLimitWindow[]>();
   private modelWindows = new Map<string, RateLimitWindow[]>();
+  private windowObservedAt = new Map<string, number>();
   private cooldowns = new Map<Executor, StoredCooldown>();
   private authModes = new Map<Executor, ProviderAuthMode>();
 
@@ -151,22 +193,35 @@ export class QuotaService {
       try {
         const loaded = readJson(this.file, validUsageFile);
         if (loaded) {
-          this.entries = loaded.entries.slice(-MAX_LEDGER_ENTRIES);
-          if (loaded.windows) {
+          this.entries = loaded.entries
+            .map(sanitizeEntry)
+            .filter((e): e is UsageLedgerEntry => e !== undefined)
+            .slice(-MAX_LEDGER_ENTRIES);
+          const now = this.nowFn();
+          if (loaded.windows && typeof loaded.windows === 'object') {
             for (const id of EXECUTOR_IDS) {
               const list = loaded.windows[id];
-              if (Array.isArray(list)) this.cliWindows.set(id, list.map(sanitizeWindow));
-            }
-          }
-          if (loaded.cooldowns) {
-            for (const id of EXECUTOR_IDS) {
-              const cd = loaded.cooldowns[id];
-              if (cd && typeof cd.until === 'number' && cd.until > this.nowFn()) {
-                this.cooldowns.set(id, { until: cd.until, reason: sanitizeError(cd.reason), model: cd.model });
+              if (Array.isArray(list)) {
+                const sanitized = list
+                  .map(sanitizeWindowMaybe)
+                  .filter((w): w is RateLimitWindow => w !== undefined);
+                if (sanitized.length > 0) this.cliWindows.set(id, sanitized);
               }
             }
           }
-          this.prune(this.nowFn());
+          if (loaded.cooldowns && typeof loaded.cooldowns === 'object') {
+            for (const id of EXECUTOR_IDS) {
+              const cd = record(loaded.cooldowns[id]);
+              if (cd && typeof cd.until === 'number' && Number.isFinite(cd.until) && cd.until > now) {
+                this.cooldowns.set(id, {
+                  until: cd.until,
+                  reason: typeof cd.reason === 'string' ? sanitizeError(cd.reason) : undefined,
+                  model: typeof cd.model === 'string' ? cd.model : undefined,
+                });
+              }
+            }
+          }
+          this.prune(now);
         }
       } catch {
         /* Start with an empty ledger if the previous file cannot be parsed. */
@@ -218,6 +273,26 @@ export class QuotaService {
       const fresh = list.filter((w) => w.resetsAt === undefined || w.resetsAt > now);
       if (fresh.length > 0) this.cliWindows.set(ex, fresh);
       else this.cliWindows.delete(ex);
+      for (const w of list) {
+        if (w.resetsAt !== undefined && w.resetsAt <= now) {
+          this.windowObservedAt.delete(`${ex}:${w.id}`);
+        }
+      }
+    }
+    for (const [key, list] of this.modelWindows) {
+      const fresh = list.filter((w) => w.resetsAt === undefined || w.resetsAt > now);
+      if (fresh.length > 0) this.modelWindows.set(key, fresh);
+      else this.modelWindows.delete(key);
+    }
+    while (this.modelWindows.size > MAX_MODEL_WINDOWS) {
+      const oldest = this.modelWindows.keys().next().value;
+      if (oldest === undefined) break;
+      this.modelWindows.delete(oldest);
+    }
+    while (this.windowObservedAt.size > MAX_OBSERVED_KEYS) {
+      const oldest = this.windowObservedAt.keys().next().value;
+      if (oldest === undefined) break;
+      this.windowObservedAt.delete(oldest);
     }
   }
 
@@ -272,7 +347,7 @@ export class QuotaService {
     }
 
     if (input.windows?.length) {
-      this.mergeWindows(input.executor, input.windows, model);
+      this.mergeWindows(input.executor, input.windows, model, now);
     }
     if (isRateLimit) {
       this.applyCooldown(input.executor, model, input.error ?? 'Исчерпан лимит запросов', input.retryAfterMs, now);
@@ -282,11 +357,12 @@ export class QuotaService {
     this.emit(now);
   }
 
-  recordCliWindows(executor: Executor, windows: RateLimitWindow[], model?: string, at?: number): void {
+  recordCliWindows(executor: Executor, windows: RateLimitWindow[], model?: string, at?: number, observedAt?: number): void {
     if (!windows.length) return;
     const now = at ?? this.nowFn();
+    const seenAt = typeof observedAt === 'number' && Number.isFinite(observedAt) ? observedAt : now;
     this.prune(now);
-    this.mergeWindows(executor, windows, model);
+    this.mergeWindows(executor, windows, model, seenAt);
     this.persist();
     this.emit(now);
   }
@@ -299,25 +375,43 @@ export class QuotaService {
     this.emit(now);
   }
 
-  private mergeWindows(executor: Executor, incoming: readonly RateLimitWindow[], model?: string): void {
-    const sanitized = incoming.map(sanitizeWindow);
+  private mergeWindows(executor: Executor, incoming: readonly RateLimitWindow[], model?: string, observedAt?: number): void {
+    const sanitized = incoming
+      .map(sanitizeWindowMaybe)
+      .filter((w): w is RateLimitWindow => w !== undefined);
+    if (!sanitized.length) return;
     const byId = new Map<string, RateLimitWindow>((this.cliWindows.get(executor) ?? []).map((w) => [w.id, w]));
-    for (const w of sanitized) byId.set(w.id, w);
+    const accepted: RateLimitWindow[] = [];
+    for (const w of sanitized) {
+      const obsKey = `${executor}:${w.id}`;
+      const prevObs = this.windowObservedAt.get(obsKey);
+      if (observedAt !== undefined && prevObs !== undefined && observedAt < prevObs) {
+        continue;
+      }
+      if (observedAt !== undefined) {
+        if (this.windowObservedAt.has(obsKey)) this.windowObservedAt.delete(obsKey);
+        this.windowObservedAt.set(obsKey, observedAt);
+      }
+      byId.set(w.id, w);
+      accepted.push(w);
+    }
+    if (!accepted.length) return;
     this.cliWindows.set(executor, [...byId.values()]);
 
     if (model) {
       const key = `${executor}:${model}`;
       const modelById = new Map<string, RateLimitWindow>((this.modelWindows.get(key) ?? []).map((w) => [w.id, w]));
-      for (const w of sanitized) modelById.set(w.id, w);
+      for (const w of accepted) modelById.set(w.id, w);
+      if (this.modelWindows.has(key)) this.modelWindows.delete(key);
       this.modelWindows.set(key, [...modelById.values()]);
     }
   }
 
   private applyCooldown(executor: Executor, model: string | undefined, reason: string, retryAfterMs: number | undefined, now: number): void {
     const policy = resolveEffectiveOrchestration(this.getSettings());
-    const fallbackMs = Math.max(15_000, policy.defaultCooldownSec * 1_000);
+    const fallbackMs = Math.min(MAX_RETRY_AFTER_MS, Math.max(15_000, policy.defaultCooldownSec * 1_000));
     const waitMs = typeof retryAfterMs === 'number' && Number.isFinite(retryAfterMs) && retryAfterMs > 0
-      ? Math.max(5_000, retryAfterMs)
+      ? Math.min(MAX_RETRY_AFTER_MS, Math.max(5_000, retryAfterMs))
       : fallbackMs;
     const nextUntil = now + waitMs;
     const prev = this.cooldowns.get(executor);
@@ -342,17 +436,24 @@ export class QuotaService {
   }
 
   reset(executor?: Executor): void {
-    if (executor) {
+    if (executor !== undefined) {
+      if (typeof executor !== 'string' || !VALID_EXECUTORS.has(executor)) {
+        throw new Error(`Неизвестный исполнитель: ${String(executor)}`);
+      }
       this.entries = this.entries.filter((e) => e.executor !== executor);
       this.cliWindows.delete(executor);
       this.cooldowns.delete(executor);
       for (const key of [...this.modelWindows.keys()]) {
         if (key.startsWith(`${executor}:`)) this.modelWindows.delete(key);
       }
+      for (const key of [...this.windowObservedAt.keys()]) {
+        if (key.startsWith(`${executor}:`)) this.windowObservedAt.delete(key);
+      }
     } else {
       this.entries = [];
       this.cliWindows.clear();
       this.modelWindows.clear();
+      this.windowObservedAt.clear();
       this.cooldowns.clear();
     }
     this.persist();

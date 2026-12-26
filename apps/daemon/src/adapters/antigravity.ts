@@ -58,14 +58,23 @@ export class AntigravityAdapter {
   private readonly dbPath: string;
   private readonly metadata = new Map<string, { at: number; value: Metadata }>();
   private polling = false;
+  private timer?: ReturnType<typeof setInterval>;
   constructor(store: Store, root = join(homedir(), '.gemini', 'antigravity', 'brain')) {
     this.store = store;
     this.root = root;
     this.dbPath = join(dirname(root), 'conversation_summaries.db');
   }
   start(): void {
+    if (this.timer) return;
     this.poll();
-    setInterval(() => this.poll(), 1000).unref();
+    this.timer = setInterval(() => this.poll(), 1000);
+    this.timer.unref();
+  }
+  stop(): void {
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = undefined;
+    }
   }
   poll(): void {
     if (this.polling) return;

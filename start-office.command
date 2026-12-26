@@ -34,7 +34,7 @@ has_supported_node() {
 prepend_path_dir() {
   local dir="$1"
   if [ -d "$dir" ] && [[ ":${PATH:-}:" != *":${dir}:"* ]]; then
-    PATH="${dir}:${PATH:-}"
+    PATH="${dir}${PATH:+:${PATH}}"
     export PATH
   fi
 }

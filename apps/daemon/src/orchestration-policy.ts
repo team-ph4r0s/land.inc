@@ -62,12 +62,14 @@ function normalizeSoftBudgets(raw?: Partial<Record<Executor, ProviderSoftBudget>
   for (const id of EXECUTOR_IDS) {
     const entry = raw[id];
     if (!entry || typeof entry !== 'object') continue;
-    const hourly = typeof entry.hourlyRequests === 'number' && Number.isFinite(entry.hourlyRequests) && entry.hourlyRequests > 0
+    const hourlyRaw = typeof entry.hourlyRequests === 'number' && Number.isFinite(entry.hourlyRequests) && entry.hourlyRequests > 0
       ? Math.min(10_000, Math.round(entry.hourlyRequests))
       : undefined;
-    const daily = typeof entry.dailyRequests === 'number' && Number.isFinite(entry.dailyRequests) && entry.dailyRequests > 0
+    const hourly = hourlyRaw !== undefined && hourlyRaw > 0 ? hourlyRaw : undefined;
+    const dailyRaw = typeof entry.dailyRequests === 'number' && Number.isFinite(entry.dailyRequests) && entry.dailyRequests > 0
       ? Math.min(100_000, Math.round(entry.dailyRequests))
       : undefined;
+    const daily = dailyRaw !== undefined && dailyRaw > 0 ? dailyRaw : undefined;
     if (hourly !== undefined || daily !== undefined) {
       out[id] = {
         ...(hourly !== undefined ? { hourlyRequests: hourly } : {}),
