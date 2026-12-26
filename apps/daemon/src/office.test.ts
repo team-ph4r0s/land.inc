@@ -1,4 +1,6 @@
 import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 const require = createRequire(import.meta.url);
 import type { Task } from '@land/protocol';
 import { test } from 'node:test';
@@ -83,7 +85,7 @@ test('the task board refuses bad input before starting anything', () => {
   const board = new TaskBoard(new Store(), { executors: fakeExecutors(), file: null });
   const base = { prompt: 'x', cwd: process.cwd(), executor: 'codex', model: 'gpt-6-luna', access: 'read' } as const;
   assert.throws(() => board.create({ ...base, prompt: '  ' }), /Опишите задачу/);
-  assert.throws(() => board.create({ ...base, cwd: 'C:/definitely/missing/folder' }), /Папка проекта не найдена/);
+  assert.throws(() => board.create({ ...base, cwd: join(tmpdir(), `land-definitely-missing-${process.pid}`) }), /Папка проекта не найдена/);
   assert.throws(() => board.create({ ...base, executor: 'bash' as any }), /Неизвестный исполнитель/);
   assert.throws(() => board.create({ ...base, access: 'admin' as any }), /Неизвестный режим доступа/);
 });
@@ -200,7 +202,8 @@ test('one writer per folder, readers are welcome', { timeout: 10_000 }, () => {
   board.config = () => ({ projects: [cwd], outsideGit: [], executors: { codex: { available: true, models: [{ id: 'm', label: 'M' }] }, claude: { available: false, models: [] } } });
   board.run = () => {};
   const base = { prompt: 'y', executor: 'codex', model: 'm' } as const;
-  assert.throws(() => board.create({ ...base, cwd: cwd.toUpperCase(), access: 'write' }), /уже работает задача с правом записи/);
+  const duplicateCwd = process.platform === 'linux' ? cwd : cwd.toUpperCase();
+  assert.throws(() => board.create({ ...base, cwd: duplicateCwd, access: 'write' }), /уже работает задача с правом записи/);
   assert.doesNotThrow(() => board.create({ ...base, cwd, access: 'read' }));
 });
 

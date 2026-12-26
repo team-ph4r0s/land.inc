@@ -959,6 +959,7 @@ wss.on('connection', (ws) => {
         reportCreatedTask(ws, board.reply(msg.taskId, { prompt: msg.prompt, access: msg.access, model: msg.model, effort: msg.effort }), reqId);
       } else if (msg.type === 'artifact.save') {
         if (!reqId || typeof msg.path !== 'string' || !msg.path.trim() || msg.path.length > 400) throw new Error('Некорректный путь артефакта');
+        if (isUncOrDevicePath(msg.path)) throw new Error('Сетевые и системные пути устройств запрещены');
         if (typeof msg.taskId !== 'string' || !msg.taskId.trim() || msg.taskId.length > MAX_TASK_ID_LENGTH) throw new Error('Некорректный идентификатор задачи');
         if (msg.format !== undefined && msg.format !== 'md' && msg.format !== 'txt') throw new Error('Некорректный формат артефакта');
         const task = board.get(msg.taskId);

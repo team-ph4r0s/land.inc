@@ -5,6 +5,16 @@ on:
     branches: ['main']
   pull_request:
     branches: ['main']
+  workflow_dispatch:
+    inputs:
+      runner_mode:
+        description: 'Execution target: auto (phone primary, GitHub failover), phone, or github-failover'
+        type: choice
+        options:
+          - auto
+          - phone
+          - github-failover
+        default: auto
 
 permissions:
   contents: read
@@ -14,8 +24,149 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  check:
-    name: Check (${{ matrix.os }})
+  route:
+    name: Route runner (phone primary / GitHub failover)
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    outputs:
+      target: ${{ steps.decide.outputs.target }}
+      reason: ${{ steps.decide.outputs.reason }}
+    steps:
+      - name: Decide execution runner
+        id: decide
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REPO_FULL: ${{ github.repository }}
+          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          PR_HEAD_FORK: ${{ github.event.pull_request.head.repo.fork }}
+          REQUESTED_MODE: ${{ inputs.runner_mode || 'auto' }}
+          RUNNER_PROBE_TOKEN: ${{ secrets.RUNNER_PROBE_TOKEN }}
+          PHONE_HEARTBEAT: ${{ vars.PHONE_RUNNER_HEARTBEAT || '0' }}
+          PHONE_HEARTBEAT_TTL: ${{ vars.PHONE_RUNNER_HEARTBEAT_TTL || '360' }}
+        run: |
+          set -euo pipefail
+
+          target="github"
+          reason="default failover"
+          trusted="false"
+
+          if [ "$EVENT_NAME" = "push" ] || [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            if [ "$REPO_FULL" = "team-ph4r0s/land.inc" ]; then
+              trusted="true"
+            fi
+          elif [ "$EVENT_NAME" = "pull_request" ]; then
+            if [ "$PR_HEAD_REPO" = "$REPO_FULL" ] && [ "$PR_HEAD_FORK" = "false" ]; then
+              trusted="true"
+            fi
+          fi
+
+          if [ "$trusted" != "true" ]; then
+            target="github"
+            reason="untrusted or fork pull_request (never routed to self-hosted runner)"
+          elif [ "$REQUESTED_MODE" = "github-failover" ]; then
+            target="github"
+            reason="manual github-failover requested"
+          elif [ "$REQUESTED_MODE" = "phone" ]; then
+            target="phone"
+            reason="manual phone runner requested"
+          elif [ -n "$RUNNER_PROBE_TOKEN" ]; then
+            api_url="https://api.github.com/repos/${REPO_FULL}/actions/runners"
+            if resp="$(curl -sfS --max-time 10 -H "Authorization: Bearer ${RUNNER_PROBE_TOKEN}" -H "Accept: application/vnd.github+json" "$api_url")"; then
+              online_count="$(printf '%s' "$resp" | jq '[.runners[]? | select(.status == "online" and any(.labels[]?; .name == "land-phone"))] | length')"
+              if [ "${online_count:-0}" -gt 0 ]; then
+                target="phone"
+                reason="live Runners API reports land-phone online (${online_count})"
+              else
+                target="github"
+                reason="live Runners API reports land-phone offline -> GitHub failover"
+              fi
+            else
+              target="github"
+              reason="live Runners API probe failed -> GitHub failover"
+            fi
+          else
+            now_epoch="$(date -u +%s)"
+            if [[ "$PHONE_HEARTBEAT" =~ ^[0-9]+$ ]] && [[ "$PHONE_HEARTBEAT_TTL" =~ ^[0-9]+$ ]] && [ "$PHONE_HEARTBEAT" -gt 0 ]; then
+              age=$(( now_epoch - PHONE_HEARTBEAT ))
+              if [ "$age" -ge -60 ] && [ "$age" -le "$PHONE_HEARTBEAT_TTL" ]; then
+                target="phone"
+                reason="PHONE_RUNNER_HEARTBEAT is fresh (age=${age}s, ttl=${PHONE_HEARTBEAT_TTL}s)"
+              else
+                target="github"
+                reason="PHONE_RUNNER_HEARTBEAT is stale (age=${age}s, ttl=${PHONE_HEARTBEAT_TTL}s) -> GitHub failover"
+              fi
+            else
+              target="github"
+              reason="PHONE_RUNNER_HEARTBEAT disabled or unset -> GitHub failover"
+            fi
+          fi
+
+          echo "target=${target}" >> "$GITHUB_OUTPUT"
+          echo "reason=${reason}" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Runner Routing"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| Trusted ref | \`${trusted}\` |"
+            echo "| Mode | \`${REQUESTED_MODE}\` |"
+            echo "| Target | **\`${target}\`** |"
+            echo "| Reason | ${reason} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  phone-ci-e2e:
+    name: Primary CI & E2E (Phone ARM64)
+    needs: route
+    if: needs.route.outputs.target == 'phone'
+    runs-on: [self-hosted, linux, arm64, land-phone]
+    timeout-minutes: 20
+    outputs:
+      tests_started: ${{ steps.mark.outputs.started }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Verify pre-installed Node.js 24+
+        run: |
+          node -v
+          major="$(node -p 'process.versions.node.split(".")[0]')"
+          if [ "$major" -lt 24 ]; then
+            echo "::error::Expected Node.js >= 24 on self-hosted runner, got $(node -v)"
+            exit 1
+          fi
+
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Mark tests started
+        id: mark
+        run: echo "started=true" >> "$GITHUB_OUTPUT"
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Test
+        run: npm test
+
+      - name: Build
+        run: npm run build
+
+      - name: Verify launcher scripts syntax
+        run: bash -n start-office.sh start-office.command
+
+      - name: Headless Chromium E2E
+        run: npm run e2e
+
+  github-ci:
+    name: Failover CI (${{ matrix.os }})
+    needs: [route, phone-ci-e2e]
+    if: ${{ !cancelled() && (needs.route.outputs.target == 'github' || (needs.route.outputs.target == 'phone' && needs.phone-ci-e2e.result != 'success' && needs.phone-ci-e2e.outputs.tests_started != 'true')) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:
@@ -27,12 +178,12 @@ jobs:
         shell: bash
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           persist-credentials: false
 
       - name: Setup Node.js 24
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: '24'
           cache: 'npm'
@@ -57,10 +208,86 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $tokens = $null
-          $errors = $null
-          [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path 'apps/daemon/src/windows-dns.ps1').Path, [ref]$tokens, [ref]$errors)
-          if ($errors.Count -gt 0) {
-            $errors | ForEach-Object { Write-Error $_.ToString() }
-            exit 1
+          $scripts = @(
+            'apps/daemon/src/windows-dns.ps1',
+            'scripts/phone-runner/heartbeat-watchdog.ps1',
+            'scripts/phone-runner/start-phone-runner.ps1',
+            'scripts/phone-runner/stop-phone-runner.ps1'
+          )
+          $failed = $false
+          foreach ($rel in $scripts) {
+            $tokens = $null
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $rel).Path, [ref]$tokens, [ref]$errors)
+            if ($errors.Count -gt 0) {
+              $failed = $true
+              $errors | ForEach-Object { Write-Error "${rel}: $($_.ToString())" }
+            }
           }
+          if ($failed) { exit 1 }
+
+  github-e2e:
+    name: Failover E2E (ubuntu-latest)
+    needs: [route, phone-ci-e2e]
+    if: ${{ !cancelled() && (needs.route.outputs.target == 'github' || (needs.route.outputs.target == 'phone' && needs.phone-ci-e2e.result != 'success' && needs.phone-ci-e2e.outputs.tests_started != 'true')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Build
+        run: npm run build
+
+      - name: Headless Chromium E2E
+        run: npm run e2e
+
+  ci-status:
+    name: CI & E2E Status
+    needs: [route, phone-ci-e2e, github-ci, github-e2e]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Evaluate overall result
+        shell: bash
+        env:
+          TARGET: ${{ needs.route.outputs.target }}
+          REASON: ${{ needs.route.outputs.reason }}
+          PHONE_RES: ${{ needs.phone-ci-e2e.result }}
+          GH_CI_RES: ${{ needs.github-ci.result }}
+          GH_E2E_RES: ${{ needs.github-e2e.result }}
+        run: |
+          set -euo pipefail
+          {
+            echo "### CI & E2E Summary"
+            echo ""
+            echo "| Job | Result |"
+            echo "| --- | --- |"
+            echo "| Selected target | \`${TARGET}\` (${REASON}) |"
+            echo "| Primary phone CI & E2E | \`${PHONE_RES}\` |"
+            echo "| Failover GitHub CI (3 OS) | \`${GH_CI_RES}\` |"
+            echo "| Failover GitHub E2E | \`${GH_E2E_RES}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "$PHONE_RES" = "success" ]; then
+            echo "PASSED via primary phone runner."
+            exit 0
+          fi
+          if [ "$GH_CI_RES" = "success" ] && [ "$GH_E2E_RES" = "success" ]; then
+            echo "PASSED via GitHub failover runners."
+            exit 0
+          fi
+          echo "::error::CI & E2E failed (phone=${PHONE_RES}, github-ci=${GH_CI_RES}, github-e2e=${GH_E2E_RES})."
+          exit 1

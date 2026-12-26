@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -32,7 +32,7 @@ test('MarkItDown installs on demand, reports failure and supports a successful r
 });
 
 test('pipeline converts attachments and measures full context; compaction keeps headings, signatures and names', (t) => {
-  const cwd = mkdtempSync(join(tmpdir(), 'land-mcp-'));
+  const cwd = realpathSync(mkdtempSync(join(tmpdir(), 'land-mcp-')));
   t.after(() => rmSync(cwd, { force: true, recursive: true }));
   writeFileSync(join(cwd, 'notes.html'), '<script>discard()</script><h2>Раздел</h2><p>Текст &amp; заметки</p>');
   writeFileSync(join(cwd, 'book.epub'), 'fixture');

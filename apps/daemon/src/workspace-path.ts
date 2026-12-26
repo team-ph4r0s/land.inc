@@ -117,6 +117,9 @@ export function sanitizeWorkspacePath(targetPath: string, allowedRoot: string): 
   if (isDriveRoot(resolvedTarget)) {
     throw new Error('Корень диска запрещён');
   }
+  if (hasForbiddenEnvSegment(resolvedTarget)) {
+    throw new Error('Доступ к файлам .env запрещён');
+  }
 
   const canonRoot = canonicalizePath(resolvedRoot);
   const canonTarget = canonicalizePath(resolvedTarget);

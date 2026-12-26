@@ -258,7 +258,7 @@ export function places(executor: Executor, env: NodeJS.ProcessEnv = process.env,
   const add = (source: string, depth: number, ...dirs: (string | undefined)[]) => {
     for (const raw of dirs) {
       const dir = cleanEnvDir(raw);
-      if (!dir || !isAbsolute(dir)) continue;
+      if (!dir || !(isAbsolute(dir) || (win && /^[A-Za-z]:[\\/]/.test(dir)))) continue;
       const key = `${depth}\0${normalizeFsKey(dir)}`;
       if (seen.has(key)) continue;
       seen.add(key);
