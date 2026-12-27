@@ -12,7 +12,8 @@ param(
     [string]$RunnerLabel = 'land-phone',
     [int]$ProxyPort = 31280,
     [int]$IntervalSeconds = 120,
-    [switch]$NoWatchdog
+    [switch]$NoWatchdog,
+    [switch]$AllowFakeIp
 )
 
 Set-StrictMode -Version Latest
@@ -32,6 +33,26 @@ function Resolve-AdbPath {
     return $null
 }
 
+function Invoke-Adb {
+    param(
+        [Parameter(Mandatory = $true)][string]$AdbPath,
+        [Parameter(Mandatory = $true)][string[]]$Arguments
+    )
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        & $AdbPath @Arguments 2>$null
+    } finally {
+        $ErrorActionPreference = $prev
+    }
+}
+
+function Test-ProxyListening {
+    param([int]$Port)
+    $conn = Get-NetTCPConnection -LocalAddress '127.0.0.1' -LocalPort $Port -State Listen -ErrorAction SilentlyContinue
+    return ($null -ne $conn)
+}
+
 $adb = Resolve-AdbPath
 if (-not $adb) {
     Write-Error 'adb executable not found.'
@@ -39,7 +60,7 @@ if (-not $adb) {
 }
 
 if ([string]::IsNullOrWhiteSpace($Serial)) {
-    $devices = @((& $adb devices 2>$null) | Where-Object { $_ -match '^\S+\s+device$' } | ForEach-Object { ($_ -split '\s+')[0] })
+    $devices = @((Invoke-Adb -AdbPath $adb -Arguments @('devices')) | Where-Object { $_ -match '^\S+\s+device$' } | ForEach-Object { ($_ -split '\s+')[0] })
     if ($devices.Count -ne 1) {
         Write-Error "Expected exactly 1 online ADB device, found $($devices.Count). Pass -Serial explicitly."
         exit 1
@@ -47,17 +68,60 @@ if ([string]::IsNullOrWhiteSpace($Serial)) {
     $Serial = $devices[0]
 }
 
-$listen = Get-NetTCPConnection -LocalPort $ProxyPort -State Listen -ErrorAction SilentlyContinue
-if (-not $listen) {
-    Write-Warning "Local proxy port $ProxyPort is not listening on 127.0.0.1. Ensure the host proxy is running before the phone runner connects."
+if (-not (Test-ProxyListening -Port $ProxyPort)) {
+    $nodeCmd = Get-Command node -ErrorAction SilentlyContinue
+    if (-not $nodeCmd) {
+        Write-Error 'node executable not found; cannot auto-start adb-proxy.mjs.'
+        exit 1
+    }
+    $proxyScript = Join-Path $PSScriptRoot 'adb-proxy.mjs'
+    if (-not (Test-Path -LiteralPath $proxyScript -PathType Leaf)) {
+        Write-Error "Proxy script not found: $proxyScript"
+        exit 1
+    }
+    $proxyPidFile = Join-Path $env:TEMP 'land-phone-proxy.pid'
+    $proxyArgs = @("`"$proxyScript`"", '--port', [string]$ProxyPort)
+    if ($AllowFakeIp) {
+        $proxyArgs += '--allow-fake-ip'
+    }
+    $proxyProc = Start-Process -FilePath $nodeCmd.Source -ArgumentList $proxyArgs -WindowStyle Hidden -PassThru
+    Set-Content -LiteralPath $proxyPidFile -Value ([string]$proxyProc.Id) -Encoding ascii
+
+    $proxyReady = $false
+    for ($i = 0; $i -lt 25; $i++) {
+        if (Test-ProxyListening -Port $ProxyPort) {
+            $proxyReady = $true
+            break
+        }
+        if ($proxyProc.HasExited) {
+            break
+        }
+        Start-Sleep -Milliseconds 200
+    }
+    if (-not $proxyReady) {
+        if (-not $proxyProc.HasExited) {
+            Stop-Process -Id $proxyProc.Id -Force -ErrorAction SilentlyContinue
+        }
+        Remove-Item -LiteralPath $proxyPidFile -Force -ErrorAction SilentlyContinue
+        Write-Error "Timed out waiting for adb-proxy.mjs to listen on 127.0.0.1:$ProxyPort."
+        exit 1
+    }
+    $fakeIpNote = if ($AllowFakeIp) { ' (allow-fake-ip enabled)' } else { '' }
+    Write-Host "Started adb-proxy on 127.0.0.1:$ProxyPort$fakeIpNote (PID $($proxyProc.Id))."
+} elseif ($AllowFakeIp) {
+    Write-Warning "adb-proxy is already listening on 127.0.0.1:$ProxyPort; -AllowFakeIp was not applied to the existing process."
 }
 
-& $adb -s $Serial reverse "tcp:$ProxyPort" "tcp:$ProxyPort" | Out-Null
+Invoke-Adb -AdbPath $adb -Arguments @('-s', $Serial, 'reverse', "tcp:$ProxyPort", "tcp:$ProxyPort") | Out-Null
+if ($LASTEXITCODE -ne 0) {
+    Write-Error "adb reverse failed for tcp:$ProxyPort."
+    exit 1
+}
 
-$psOut = (& $adb -s $Serial shell ps -ef 2>$null | Out-String)
+$psOut = (Invoke-Adb -AdbPath $adb -Arguments @('-s', $Serial, 'shell', 'ps', '-ef') | Out-String)
 if ($psOut -notmatch [regex]::Escape($RunnerDir)) {
     Write-Host "Starting runner in $RunnerDir on attached Android device..."
-    & $adb -s $Serial shell "nohup $RunnerDir/start-runner.sh </dev/null >$RunnerDir/runner.log 2>&1 &" | Out-Null
+    Invoke-Adb -AdbPath $adb -Arguments @('-s', $Serial, 'shell', "nohup $RunnerDir/start-runner.sh </dev/null >$RunnerDir/runner.log 2>&1 &") | Out-Null
 } else {
     Write-Host "Runner process for $RunnerDir is already running."
 }

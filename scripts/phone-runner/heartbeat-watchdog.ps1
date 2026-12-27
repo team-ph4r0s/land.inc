@@ -44,7 +44,13 @@ function Resolve-AdbPath {
 function Resolve-DeviceSerial {
     param([string]$Adb, [string]$Requested)
     if (-not [string]::IsNullOrWhiteSpace($Requested)) { return $Requested.Trim() }
-    $lines = & $Adb devices 2>$null
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $lines = & $Adb devices 2>$null
+    } finally {
+        $ErrorActionPreference = $prev
+    }
     $online = @($lines | Where-Object { $_ -match '^\S+\s+device$' } | ForEach-Object { ($_ -split '\s+')[0] })
     if ($online.Count -eq 1) { return $online[0] }
     return ''
@@ -56,6 +62,9 @@ function Set-Heartbeat {
     $ErrorActionPreference = 'Continue'
     try {
         & gh variable set PHONE_RUNNER_HEARTBEAT --repo $Repository --body $Value 2>$null | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            Write-Warning "Failed to update PHONE_RUNNER_HEARTBEAT (gh exit $LASTEXITCODE)"
+        }
     } finally {
         $ErrorActionPreference = $prev
     }

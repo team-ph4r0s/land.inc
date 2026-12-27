@@ -28,8 +28,28 @@ function Resolve-AdbPath {
     return $null
 }
 
+function Invoke-Adb {
+    param(
+        [Parameter(Mandatory = $true)][string]$AdbPath,
+        [Parameter(Mandatory = $true)][string[]]$Arguments
+    )
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        & $AdbPath @Arguments 2>$null
+    } finally {
+        $ErrorActionPreference = $prev
+    }
+}
+
 # 1. Disable heartbeat first for immediate failover.
-& gh variable set PHONE_RUNNER_HEARTBEAT --repo $Repo --body '0' 2>$null | Out-Null
+$prevPref = $ErrorActionPreference
+$ErrorActionPreference = 'Continue'
+try {
+    & gh variable set PHONE_RUNNER_HEARTBEAT --repo $Repo --body '0' 2>$null | Out-Null
+} finally {
+    $ErrorActionPreference = $prevPref
+}
 Write-Host 'PHONE_RUNNER_HEARTBEAT set to 0 (instant GitHub failover active).'
 
 # 2. Stop background heartbeat watchdog.
@@ -47,11 +67,25 @@ if (Test-Path -LiteralPath $pidFile) {
 $adb = Resolve-AdbPath
 if ($adb) {
     if ([string]::IsNullOrWhiteSpace($Serial)) {
-        $devices = @((& $adb devices 2>$null) | Where-Object { $_ -match '^\S+\s+device$' } | ForEach-Object { ($_ -split '\s+')[0] })
+        $devices = @((Invoke-Adb -AdbPath $adb -Arguments @('devices')) | Where-Object { $_ -match '^\S+\s+device$' } | ForEach-Object { ($_ -split '\s+')[0] })
         if ($devices.Count -eq 1) { $Serial = $devices[0] }
     }
     if (-not [string]::IsNullOrWhiteSpace($Serial)) {
-        & $adb -s $Serial shell "if [ -x $RunnerDir/stop-runner.sh ]; then $RunnerDir/stop-runner.sh; fi" 2>$null | Out-Null
+        Invoke-Adb -AdbPath $adb -Arguments @('-s', $Serial, 'shell', "if [ -x $RunnerDir/stop-runner.sh ]; then $RunnerDir/stop-runner.sh; fi") | Out-Null
         Write-Host "Stop script executed for $RunnerDir."
     }
+}
+
+# 4. Stop local adb-proxy if started by start-phone-runner.ps1.
+$proxyPidFile = Join-Path $env:TEMP 'land-phone-proxy.pid'
+if (Test-Path -LiteralPath $proxyPidFile) {
+    $proxyPidRaw = (Get-Content -LiteralPath $proxyPidFile -ErrorAction SilentlyContinue | Out-String).Trim()
+    if ($proxyPidRaw -match '^\d+$') {
+        $proxyProc = Get-Process -Id ([int]$proxyPidRaw) -ErrorAction SilentlyContinue
+        if ($null -ne $proxyProc -and $proxyProc.ProcessName -eq 'node') {
+            Stop-Process -Id $proxyProc.Id -Force -ErrorAction SilentlyContinue
+            Write-Host "Stopped adb-proxy (PID $($proxyProc.Id))."
+        }
+    }
+    Remove-Item -LiteralPath $proxyPidFile -Force -ErrorAction SilentlyContinue
 }
